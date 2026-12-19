@@ -313,6 +313,7 @@ Model Hub của Viettel theo chuẩn OpenAI, nên phần trợ lý hội thoại
    | Embedding | vai/VT-Embed-1B-v2, Qwen3-Embedding-4B | Chạy tốt, 0,4 giây |
    | Rerank | Qwen/Qwen3-Reranker-4B | Chạy tốt, xếp hạng đúng |
    | Rerank | BAAI/bge-reranker-v2-m3 | Lỗi phía Viettel (HTTP 500) |
+   | Biển số (gói Trải nghiệm, `viettel_ai.nhan_dang_bien_so`) | ANPR | Đọc đúng `29A00003`, độ tin cậy 1,0, ~4 giây; ảnh phải thấy cả xe lẫn biển số |
 
    Embedding và Rerank không có chỗ dùng trực tiếp trong Home Assistant; chúng dành cho ứng dụng tra cứu tài liệu riêng.
 
