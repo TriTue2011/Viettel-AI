@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .entity import thiet_bi_viettel
 from .const import (
     DOMAIN,
     OP_ANPR,
@@ -81,6 +82,7 @@ class ViettelAISourceSensor(SensorEntity):
         self._operation = operation
         self._attr_name = name
         self._attr_unique_id = f"{config_entry.entry_id}_{unique_id_suffix}"
+        self._attr_device_info = thiet_bi_viettel(config_entry.entry_id)
         self._attr_icon = icon
 
     @property

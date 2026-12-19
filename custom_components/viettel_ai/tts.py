@@ -14,6 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import ViettelAIError
 from .audio import concat_mp3, concat_wav, split_text_for_tts
+from .entity import thiet_bi_viettel
 from .const import (
     CONF_FORMAT,
     CONF_SPEED,
@@ -110,7 +111,7 @@ async def async_setup_entry(
 class ViettelAITTSEntity(TextToSpeechEntity):
     """Viettel AI Text-to-Speech entity."""
 
-    _attr_name = "Viettel AI"
+    _attr_name = "Viettel AI TTS"
 
     def __init__(
         self,
@@ -121,6 +122,7 @@ class ViettelAITTSEntity(TextToSpeechEntity):
         self._config_entry = config_entry
         self._runtime = runtime
         self._attr_unique_id = f"{config_entry.entry_id}_tts"
+        self._attr_device_info = thiet_bi_viettel(config_entry.entry_id)
 
     @property
     def supported_languages(self) -> list[str]:
