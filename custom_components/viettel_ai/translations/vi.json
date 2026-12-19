@@ -3,18 +3,25 @@
     "step": {
       "user": {
         "title": "Thiết lập Viettel AI",
-        "description": "Nhập mã token API của Viettel AI để bật chuyển văn bản thành giọng nói (TTS) và nhận dạng giọng nói (STT) tiếng Việt. Lấy token tại https://viettelai.vn/dashboard/token.",
+        "description": "Nhập ít nhất một khoá xác thực: token gói Trải nghiệm (https://viettelai.vn/dashboard/token) và/hoặc API key Model Hub (https://viettelai.vn/model-as-a-service/v1). Có thể nhập cả hai để tự động chuyển nguồn khi gặp sự cố.",
         "data": {
-          "token": "Mã API token"
+          "token": "Token gói Trải nghiệm",
+          "model_hub_api_key": "API key Model Hub",
+          "source_mode": "Chế độ chọn nguồn"
         },
         "data_description": {
-          "token": "Token Viettel AI lấy từ https://viettelai.vn/dashboard/token. Mã sẽ được kiểm tra bằng một yêu cầu TTS ngắn và chỉ lưu trong Home Assistant."
+          "token": "Token Viettel AI gói Trải nghiệm lấy từ https://viettelai.vn/dashboard/token. Mã được kiểm tra bằng một yêu cầu TTS ngắn và chỉ lưu trong Home Assistant.",
+          "model_hub_api_key": "API key Viettel AI Model Hub (chuẩn OpenAI vai-tts/vai-stt). Mã được kiểm tra bằng một yêu cầu TTS ngắn và chỉ lưu trong Home Assistant.",
+          "source_mode": "Chọn 'trai_nghiem_truoc' (ưu tiên gói Trải nghiệm, tự chuyển sang Model Hub khi lỗi), 'trai_nghiem' (chỉ gói Trải nghiệm) hoặc 'model_hub' (chỉ Model Hub)."
         }
       }
     },
     "error": {
-      "invalid_auth": "Mã API token không hợp lệ hoặc không có quyền truy cập. Vui lòng kiểm tra lại token tại https://viettelai.vn/dashboard/token.",
+      "invalid_auth": "Token hoặc API key không hợp lệ hoặc không có quyền truy cập. Vui lòng kiểm tra lại.",
+      "quota_exceeded": "Token hoặc API key đã hết hạn mức, bị giới hạn lượt gọi hoặc đã hết hạn.",
       "cannot_connect": "Không thể kết nối đến dịch vụ Viettel AI. Vui lòng kiểm tra kết nối mạng và thử lại.",
+      "no_api_key": "Vui lòng nhập ít nhất token gói Trải nghiệm hoặc API key Model Hub.",
+      "source_not_configured": "Chế độ nguồn đã chọn yêu cầu khoá tương ứng nhưng chưa được nhập.",
       "unknown": "Đã xảy ra lỗi không xác định. Vui lòng thử lại sau."
     },
     "abort": {
@@ -25,20 +32,34 @@
     "step": {
       "init": {
         "title": "Tuỳ chọn Viettel AI",
-        "description": "Cấu hình các thiết lập mặc định cho tính năng chuyển văn bản thành giọng nói (TTS) của Viettel AI.",
+        "description": "Cập nhật khoá API, chế độ chọn nguồn và các thiết lập mặc định cho chuyển văn bản thành giọng nói (TTS). Chỉ các khoá mới thêm hoặc thay đổi mới được kiểm tra lại.",
         "data": {
+          "token": "Token gói Trải nghiệm",
+          "model_hub_api_key": "API key Model Hub",
+          "source_mode": "Chế độ chọn nguồn",
           "voice": "Giọng đọc mặc định",
           "speed": "Tốc độ đọc",
           "format": "Định dạng âm thanh",
           "without_filter": "Tắt bộ lọc âm thanh (without_filter)"
         },
         "data_description": {
+          "token": "Token Viettel AI gói Trải nghiệm lấy từ https://viettelai.vn/dashboard/token. Để trống để xoá nếu đã cấu hình API key Model Hub.",
+          "model_hub_api_key": "API key Viettel AI Model Hub (chuẩn OpenAI vai-tts/vai-stt). Để trống để xoá nếu đã cấu hình token gói Trải nghiệm.",
+          "source_mode": "Chọn 'trai_nghiem_truoc' (ưu tiên gói Trải nghiệm, tự chuyển sang Model Hub khi lỗi), 'trai_nghiem' (chỉ gói Trải nghiệm) hoặc 'model_hub' (chỉ Model Hub).",
           "voice": "Giọng tiếng Việt mặc định khi không chỉ định tuỳ chọn voice trong lệnh gọi TTS.",
           "speed": "Hệ số tốc độ đọc trong khoảng từ 0.8 (chậm hơn) đến 1.2 (nhanh hơn).",
           "format": "Định dạng tệp âm thanh trả về từ Viettel AI (mp3 hoặc wav).",
           "without_filter": "Bỏ qua bộ lọc hậu xử lý của Viettel AI khi tổng hợp giọng nói. Chỉ bật nếu bạn muốn âm thanh thô chưa qua lọc."
         }
       }
+    },
+    "error": {
+      "invalid_auth": "Token hoặc API key không hợp lệ hoặc không có quyền truy cập. Vui lòng kiểm tra lại.",
+      "quota_exceeded": "Token hoặc API key đã hết hạn mức, bị giới hạn lượt gọi hoặc đã hết hạn.",
+      "cannot_connect": "Không thể kết nối đến dịch vụ Viettel AI. Vui lòng kiểm tra kết nối mạng và thử lại.",
+      "no_api_key": "Vui lòng giữ lại ít nhất token gói Trải nghiệm hoặc API key Model Hub.",
+      "source_not_configured": "Chế độ nguồn đã chọn yêu cầu khoá tương ứng nhưng chưa được nhập.",
+      "unknown": "Đã xảy ra lỗi không xác định. Vui lòng thử lại sau."
     }
   }
 }

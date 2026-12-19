@@ -139,7 +139,7 @@ class ViettelAISTTEntity(SpeechToTextEntity):
             del raw_audio
 
         try:
-            text = await self._runtime.client.async_recognize(wav_bytes)
+            text = await self._runtime.router.stt(wav_bytes)
         except ViettelAIError as err:
             _LOGGER.error("Lỗi Viettel AI STT: %s", err)
             return SpeechResult(None, SpeechResultState.ERROR)

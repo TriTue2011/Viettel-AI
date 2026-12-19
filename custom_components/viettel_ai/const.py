@@ -4,13 +4,30 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "viettel_ai"
-PLATFORMS: list[Platform] = [Platform.TTS, Platform.STT]
+PLATFORMS: list[Platform] = [Platform.TTS, Platform.STT, Platform.SENSOR]
 
-# API endpoints
+# API endpoints — gói Trải nghiệm
 API_BASE_URL = "https://viettelai.vn"
 TTS_ENDPOINT = "/tts/speech_synthesis"
 TTS_VOICES_ENDPOINT = "/tts/voices"
 STT_ENDPOINT = "/asr/recognize"
+
+# API endpoints & models — Model Hub (OpenAI-compatible)
+MODEL_HUB_BASE_URL = "https://viettelai.vn/model-as-a-service/v1"
+MODEL_HUB_TTS_ENDPOINT = "/audio/speech"
+MODEL_HUB_STT_ENDPOINT = "/audio/transcriptions"
+MODEL_HUB_TTS_MODEL = "vai-tts"
+MODEL_HUB_STT_MODEL = "vai-stt"
+
+# ANPR (nhận dạng biển số xe — gói Trải nghiệm)
+ANPR_ENDPOINT = "/plate/detect_plate"
+ANPR_TIMEOUT_SECONDS = 30
+ANPR_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+SERVICE_DETECT_PLATE = "nhan_dang_bien_so"
+EVENT_PLATE_DETECTED = "viettel_ai_bien_so"
+ATTR_CAMERA_ENTITY_ID = "camera_entity_id"
+ATTR_IMAGE_PATH = "duong_dan_anh"
+ATTR_ENTRY_ID = "entry_id"
 
 # Timeouts (seconds)
 TTS_TIMEOUT_SECONDS = 30
@@ -27,10 +44,28 @@ STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024
 
 # Configuration and option keys
 CONF_TOKEN = "token"
+CONF_MODEL_HUB_API_KEY = "model_hub_api_key"
+CONF_SOURCE_MODE = "source_mode"
 CONF_VOICE = "voice"
 CONF_SPEED = "speed"
 CONF_FORMAT = "format"
 CONF_WITHOUT_FILTER = "without_filter"
+
+# Source modes & failover cooldown
+SOURCE_TRAI_NGHIEM = "trai_nghiem"
+SOURCE_MODEL_HUB = "model_hub"
+SOURCE_TRAI_NGHIEM_TRUOC = "trai_nghiem_truoc"
+VALID_SOURCE_MODES: tuple[str, ...] = (
+    SOURCE_TRAI_NGHIEM,
+    SOURCE_MODEL_HUB,
+    SOURCE_TRAI_NGHIEM_TRUOC,
+)
+SOURCE_COOLDOWN_SECONDS = 3600.0
+
+# Operations & dispatcher signal
+OP_TTS = "tts"
+OP_STT = "stt"
+SIGNAL_SOURCE_UPDATE_FMT = f"{DOMAIN}_source_update_{{entry_id}}"
 
 # Audio format mapping for Viettel AI `tts_return_option`
 FORMAT_WAV = "wav"

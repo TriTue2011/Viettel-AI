@@ -1,0 +1,32 @@
+nhan_dang_bien_so:
+  name: Nhận dạng biển số xe
+  description: >-
+    Nhận dạng biển số xe từ ảnh chụp camera hoặc tệp ảnh trong thư mục được
+    Home Assistant cho phép bằng Viettel AI ANPR (yêu cầu token gói Trải nghiệm).
+    Chỉ định chính xác một trong hai tham số camera_entity_id hoặc duong_dan_anh.
+  fields:
+    camera_entity_id:
+      name: Thực thể camera
+      description: >-
+        Mã thực thể camera để chụp ảnh gửi nhận dạng biển số (không dùng đồng
+        thời với duong_dan_anh).
+      required: false
+      selector:
+        entity:
+          domain: camera
+    duong_dan_anh:
+      name: Đường dẫn ảnh
+      description: >-
+        Đường dẫn tới tệp ảnh biển số nằm trong thư mục được Home Assistant cho
+        phép (allowlist_external_dirs). Không dùng đồng thời với camera_entity_id.
+      required: false
+      selector:
+        text:
+    entry_id:
+      name: Mã cấu hình (Entry ID)
+      description: >-
+        Tùy chọn chọn một cấu hình Viettel AI cụ thể khi có nhiều entry. Nếu để
+        trống, tích hợp tự dùng entry đầu tiên có token gói Trải nghiệm.
+      required: false
+      selector:
+        text:

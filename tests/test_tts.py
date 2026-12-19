@@ -24,8 +24,10 @@ from custom_components.viettel_ai.const import (
     DEFAULT_WITHOUT_FILTER,
     FORMAT_MP3,
     FORMAT_WAV,
+    SOURCE_TRAI_NGHIEM,
     TTS_MAX_CHARS,
 )
+from custom_components.viettel_ai.providers import SourceRouter, TraiNghiemSource
 from custom_components.viettel_ai.tts import ViettelAITTSEntity
 
 from .conftest import FakeConfigEntry, VALID_TEST_TOKEN, make_mp3_frame
@@ -48,14 +50,20 @@ def _make_tts_entity(
             CONF_WITHOUT_FILTER: DEFAULT_WITHOUT_FILTER,
         },
     )
+    client = ViettelAIClient(client_session, VALID_TEST_TOKEN, base_url=base_url)
     runtime = ViettelAIRuntimeData(
-        client=ViettelAIClient(client_session, VALID_TEST_TOKEN, base_url=base_url),
+        router=SourceRouter(
+            mode=SOURCE_TRAI_NGHIEM,
+            trai_nghiem=TraiNghiemSource(client),
+            secrets=(VALID_TEST_TOKEN,),
+        ),
         voices=voices
         if voices is not None
         else [
             ("hn-quynhanh", "Quỳnh Anh — Nữ miền Bắc"),
             ("hcm-diemmy", "Diễm My — Nữ miền Nam"),
         ],
+        trai_nghiem_client=client,
     )
     return ViettelAITTSEntity(entry, runtime)
 

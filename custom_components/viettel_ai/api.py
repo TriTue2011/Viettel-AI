@@ -1,23 +1,37 @@
-"""Async API client for Viettel AI TTS and STT services."""
+"""Async API clients for Viettel AI (Trải nghiệm, Model Hub, and ANPR)."""
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
+from dataclasses import dataclass
 import json
 import logging
+import math
+import re
 from typing import Any
 
 import aiohttp
 
 from .audio import describe_payload_structure, extract_stt_text
 from .const import (
+    ANPR_ENDPOINT,
+    ANPR_TIMEOUT_SECONDS,
     API_BASE_URL,
     DEFAULT_FORMAT,
+    DEFAULT_LANGUAGE,
     DEFAULT_SPEED,
     DEFAULT_VOICE,
     DEFAULT_VOICES,
     DEFAULT_VOICES_MAP,
     DEFAULT_WITHOUT_FILTER,
+    FORMAT_MP3,
     FORMAT_TO_RETURN_OPTION,
+    FORMAT_WAV,
+    MODEL_HUB_BASE_URL,
+    MODEL_HUB_STT_ENDPOINT,
+    MODEL_HUB_STT_MODEL,
+    MODEL_HUB_TTS_ENDPOINT,
+    MODEL_HUB_TTS_MODEL,
     STT_ENDPOINT,
     STT_TIMEOUT_SECONDS,
     TTS_ENDPOINT,
@@ -30,12 +44,68 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 _AUTH_ERROR_CODES: frozenset[Any] = frozenset({401, 403, "401", "403"})
+_OPENAI_AUTH_CODES: frozenset[str] = frozenset(
+    {
+        "invalid_api_key",
+        "authentication_error",
+        "permission_error",
+        "permission_denied",
+        "unauthorized",
+        "forbidden",
+    }
+)
+_QUOTA_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "402",
+        "429",
+        "insufficient_quota",
+        "quota_exceeded",
+        "limit_exceeded",
+        "rate_limit_exceeded",
+        "billing_hard_limit_reached",
+        "expired",
+    }
+)
+_QUOTA_ERROR_TYPES: frozenset[str] = frozenset(
+    {
+        "insufficient_quota",
+        "rate_limit_error",
+    }
+)
+_QUOTA_MESSAGE_KEYWORDS: tuple[str, ...] = (
+    "hết hạn mức",
+    "vượt hạn mức",
+    "vượt quá hạn mức",
+    "hết lượt",
+    "hết quota",
+    "hết hạn sử dụng",
+    "hết hạn gói",
+    "tài khoản hết hạn",
+    "token hết hạn",
+    "hết tiền",
+    "hết số dư",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "insufficient quota",
+    "insufficient credit",
+    "insufficient balance",
+    "limit exceeded",
+    "token expired",
+    "account expired",
+    "key expired",
+    "subscription expired",
+    "plan expired",
+    "out of credit",
+    "payment required",
+)
 _STT_SUCCESS_CODES: frozenset[Any] = frozenset(
     {None, 0, 200, "0", "200", "SUCCESS", "success", "OK", "ok"}
 )
 _VOICE_WRAPPER_KEYS: tuple[str, ...] = ("voices", "data", "response")
 _VOICE_CODE_KEYS: tuple[str, ...] = ("code", "voice", "id", "voice_code")
 _VOICE_NAME_KEYS: tuple[str, ...] = ("name", "description", "label", "display_name")
+_BEARER_RE = re.compile(r"(?i)Bearer\s+\S+")
 
 
 class ViettelAIError(Exception):
@@ -54,11 +124,32 @@ class ViettelAIAPIError(ViettelAIError):
     """Unexpected or error response returned by Viettel AI."""
 
 
+class ViettelAIQuotaError(ViettelAIAPIError):
+    """Quota exhausted, rate-limited, or expired account error from Viettel AI."""
+
+
+@dataclass(frozen=True)
+class PlateDetectionResult:
+    """Structured result returned by Viettel AI ANPR."""
+
+    bien_so: str
+    do_tin_cay: float | None
+    mo_ta: str
+    request_id: str | None = None
+    response_code: Any = None
+
+
+def sanitize_secrets(message: str, secrets: Iterable[str] = ()) -> str:
+    """Redact configured secrets (longest first) and Bearer tokens from a string."""
+    result = message
+    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+        result = result.replace(secret, "***")
+    return _BEARER_RE.sub("Bearer ***", result)
+
+
 def _sanitize_message(message: str, token: str) -> str:
-    """Redact any occurrence of the API token from a string."""
-    if token:
-        return message.replace(token, "***")
-    return message
+    """Redact any occurrence of the API token or Bearer token from a string."""
+    return sanitize_secrets(message, (token,))
 
 
 def _try_decode_json(raw: bytes) -> tuple[bool, Any]:
@@ -84,6 +175,64 @@ def _extract_error_fields(payload: Any) -> tuple[Any, str | None]:
     return (code, None)
 
 
+def _extract_openai_error_fields(payload: Any) -> tuple[Any, str | None, str | None]:
+    """Extract (code, message, error_type) from OpenAI-style or Viettel JSON errors."""
+    if not isinstance(payload, dict):
+        return (None, None, None)
+
+    err = payload.get("error")
+    if isinstance(err, dict):
+        code = err.get("code")
+        err_type = err.get("type")
+        type_str = err_type.strip() if isinstance(err_type, str) and err_type.strip() else None
+        raw_msg = err.get("message")
+        msg_str = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else None
+        return (code, msg_str, type_str)
+    if isinstance(err, str) and err.strip():
+        return (payload.get("code"), err.strip(), None)
+
+    code, msg_str = _extract_error_fields(payload)
+    return (code, msg_str, None)
+
+
+def _is_auth_error(
+    http_status: int | None,
+    code: Any,
+    error_type: str | None = None,
+) -> bool:
+    """Return True if status/code/type denotes an authentication/authorization error."""
+    if http_status in (401, 403):
+        return True
+    if code in _AUTH_ERROR_CODES:
+        return True
+    if isinstance(code, str) and code.strip().lower() in _OPENAI_AUTH_CODES:
+        return True
+    if isinstance(error_type, str) and error_type.strip().lower() in _OPENAI_AUTH_CODES:
+        return True
+    return False
+
+
+def _is_quota_or_expiry_error(
+    http_status: int | None,
+    code: Any,
+    message: str | None,
+    error_type: str | None = None,
+) -> bool:
+    """Return True if status, code, type, or message denotes quota/rate/expiry failure."""
+    if http_status in (402, 429):
+        return True
+    if code is not None and not isinstance(code, bool):
+        if str(code).strip().lower() in _QUOTA_ERROR_CODES:
+            return True
+    if isinstance(error_type, str) and error_type.strip().lower() in _QUOTA_ERROR_TYPES:
+        return True
+    if isinstance(message, str) and message:
+        lowered = message.lower()
+        if any(keyword in lowered for keyword in _QUOTA_MESSAGE_KEYWORDS):
+            return True
+    return False
+
+
 def _format_api_error(
     prefix: str,
     http_status: int | None,
@@ -91,7 +240,7 @@ def _format_api_error(
     message: str | None,
     token: str,
 ) -> str:
-    """Build a readable, token-safe error message."""
+    """Build a readable, secret-safe error message."""
     details: list[str] = []
     if http_status is not None:
         details.append(f"HTTP {http_status}")
@@ -109,6 +258,25 @@ def _first_non_empty_str(mapping: dict[str, Any], keys: tuple[str, ...]) -> str 
         val = mapping.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
+    return None
+
+
+def _parse_confidence(raw_value: Any) -> float | None:
+    """Convert an ANPR confidence value to float when valid."""
+    if isinstance(raw_value, bool) or raw_value is None:
+        return None
+    if isinstance(raw_value, (int, float)):
+        val = float(raw_value)
+        return val if math.isfinite(val) else None
+    if isinstance(raw_value, str):
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return None
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return None
+        return val if math.isfinite(val) else None
     return None
 
 
@@ -167,8 +335,38 @@ def _parse_voices_payload(payload: Any) -> list[tuple[str, str]]:
     return parsed
 
 
+def _build_classified_error(
+    *,
+    service_label: str,
+    http_status: int | None,
+    code: Any,
+    message: str | None,
+    secret: str,
+    error_type: str | None = None,
+    auth_prefix: str = "Token Viettel AI không hợp lệ hoặc bị từ chối",
+) -> ViettelAIError:
+    """Classify an API error into Auth, Quota, or generic API error."""
+    if _is_auth_error(http_status, code, error_type):
+        return ViettelAIAuthError(
+            _format_api_error(auth_prefix, http_status, code, message, secret)
+        )
+    if _is_quota_or_expiry_error(http_status, code, message, error_type):
+        return ViettelAIQuotaError(
+            _format_api_error(
+                f"Hết hạn mức hoặc giới hạn {service_label}",
+                http_status,
+                code,
+                message,
+                secret,
+            )
+        )
+    return ViettelAIAPIError(
+        _format_api_error(f"Lỗi {service_label}", http_status, code, message, secret)
+    )
+
+
 class ViettelAIClient:
-    """Client for Viettel AI Text-to-Speech and Speech-to-Text REST APIs."""
+    """Client for Viettel AI (gói Trải nghiệm) TTS, STT, and ANPR REST APIs."""
 
     def __init__(
         self,
@@ -225,17 +423,15 @@ class ViettelAIClient:
                 _sanitize_message(f"Lỗi kết nối Viettel AI TTS: {err}", self._token)
             ) from err
 
-        if status in (401, 403):
+        if status in (401, 403, 402, 429):
             decoded_ok, decoded = _try_decode_json(raw)
             code, message = _extract_error_fields(decoded) if decoded_ok else (None, None)
-            raise ViettelAIAuthError(
-                _format_api_error(
-                    "Token Viettel AI không hợp lệ hoặc bị từ chối",
-                    status,
-                    code,
-                    message,
-                    self._token,
-                )
+            raise _build_classified_error(
+                service_label="Viettel AI TTS",
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._token,
             )
 
         looks_like_json = "application/json" in content_type or raw.lstrip().startswith(
@@ -245,24 +441,12 @@ class ViettelAIClient:
             decoded_ok, decoded = _try_decode_json(raw)
             if decoded_ok and isinstance(decoded, dict):
                 code, message = _extract_error_fields(decoded)
-                if code in _AUTH_ERROR_CODES:
-                    raise ViettelAIAuthError(
-                        _format_api_error(
-                            "Token Viettel AI không hợp lệ hoặc bị từ chối",
-                            status if status >= 400 else None,
-                            code,
-                            message,
-                            self._token,
-                        )
-                    )
-                raise ViettelAIAPIError(
-                    _format_api_error(
-                        "Lỗi Viettel AI TTS",
-                        status if status >= 400 else None,
-                        code,
-                        message,
-                        self._token,
-                    )
+                raise _build_classified_error(
+                    service_label="Viettel AI TTS",
+                    http_status=status if status >= 400 else None,
+                    code=code,
+                    message=message,
+                    secret=self._token,
                 )
             if status >= 400:
                 raise ViettelAIAPIError(f"Lỗi Viettel AI TTS (HTTP {status})")
@@ -362,17 +546,15 @@ class ViettelAIClient:
                 _sanitize_message(f"Lỗi kết nối Viettel AI STT: {err}", self._token)
             ) from err
 
-        if status in (401, 403):
+        if status in (401, 403, 402, 429):
             decoded_ok, decoded = _try_decode_json(raw)
             code, message = _extract_error_fields(decoded) if decoded_ok else (None, None)
-            raise ViettelAIAuthError(
-                _format_api_error(
-                    "Token Viettel AI không hợp lệ hoặc bị từ chối",
-                    status,
-                    code,
-                    message,
-                    self._token,
-                )
+            raise _build_classified_error(
+                service_label="Viettel AI STT",
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._token,
             )
 
         decoded_ok, payload = _try_decode_json(raw)
@@ -383,47 +565,25 @@ class ViettelAIClient:
 
         if status >= 400:
             code, message = _extract_error_fields(payload)
-            if code in _AUTH_ERROR_CODES:
-                raise ViettelAIAuthError(
-                    _format_api_error(
-                        "Token Viettel AI không hợp lệ hoặc bị từ chối",
-                        status,
-                        code,
-                        message,
-                        self._token,
-                    )
-                )
-            raise ViettelAIAPIError(
-                _format_api_error(
-                    "Lỗi Viettel AI STT",
-                    status,
-                    code,
-                    message,
-                    self._token,
-                )
+            raise _build_classified_error(
+                service_label="Viettel AI STT",
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._token,
             )
 
         if isinstance(payload, dict):
             code, message = _extract_error_fields(payload)
-            if code in _AUTH_ERROR_CODES:
-                raise ViettelAIAuthError(
-                    _format_api_error(
-                        "Token Viettel AI không hợp lệ hoặc bị từ chối",
-                        None,
-                        code,
-                        message,
-                        self._token,
-                    )
-                )
-            if isinstance(code, bool) or code not in _STT_SUCCESS_CODES:
-                raise ViettelAIAPIError(
-                    _format_api_error(
-                        "Lỗi Viettel AI STT",
-                        None,
-                        code,
-                        message,
-                        self._token,
-                    )
+            if _is_auth_error(None, code) or (
+                isinstance(code, bool) or code not in _STT_SUCCESS_CODES
+            ):
+                raise _build_classified_error(
+                    service_label="Viettel AI STT",
+                    http_status=None,
+                    code=code,
+                    message=message,
+                    secret=self._token,
                 )
 
         text = extract_stt_text(payload)
@@ -434,6 +594,379 @@ class ViettelAIClient:
             )
             raise ViettelAIAPIError(
                 "Không đọc được kết quả nhận dạng giọng nói từ phản hồi Viettel AI"
+            )
+
+        return text
+
+    async def async_detect_plate(
+        self,
+        image_bytes: bytes,
+        filename: str = "plate.jpg",
+        content_type: str = "image/jpeg",
+    ) -> PlateDetectionResult:
+        """Detect license plate number from an image via Viettel AI ANPR."""
+        url = f"{self._base_url}{ANPR_ENDPOINT}"
+        form = aiohttp.FormData()
+        form.add_field(
+            "file",
+            image_bytes,
+            filename=filename,
+            content_type=content_type,
+        )
+        form.add_field("token", self._token)
+        headers = {"accept": "application/json"}
+        timeout = aiohttp.ClientTimeout(total=ANPR_TIMEOUT_SECONDS)
+
+        try:
+            async with self._session.post(
+                url,
+                data=form,
+                headers=headers,
+                timeout=timeout,
+            ) as resp:
+                raw = await resp.read()
+                status = resp.status
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
+            raise ViettelAIConnectionError(
+                _sanitize_message(f"Lỗi kết nối Viettel AI ANPR: {err}", self._token)
+            ) from err
+
+        if status in (401, 403, 402, 429):
+            decoded_ok, decoded = _try_decode_json(raw)
+            code, message = _extract_error_fields(decoded) if decoded_ok else (None, None)
+            raise _build_classified_error(
+                service_label="Viettel AI ANPR",
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._token,
+            )
+
+        decoded_ok, payload = _try_decode_json(raw)
+        if not decoded_ok:
+            raise ViettelAIAPIError(
+                f"Phản hồi Viettel AI ANPR không phải JSON hợp lệ (HTTP {status})"
+            )
+
+        if status >= 400:
+            code, message = _extract_error_fields(payload)
+            raise _build_classified_error(
+                service_label="Viettel AI ANPR",
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._token,
+            )
+
+        if not isinstance(payload, dict):
+            _LOGGER.warning(
+                "Phản hồi Viettel AI ANPR không phải đối tượng JSON; cấu trúc: %s",
+                describe_payload_structure(payload),
+            )
+            raise ViettelAIAPIError(
+                "Phản hồi Viettel AI ANPR không đúng định dạng mong đợi"
+            )
+
+        if "code" in payload:
+            code, message = _extract_error_fields(payload)
+            if isinstance(code, bool) or code not in _STT_SUCCESS_CODES:
+                raise _build_classified_error(
+                    service_label="Viettel AI ANPR",
+                    http_status=None,
+                    code=code,
+                    message=message,
+                    secret=self._token,
+                )
+
+        if "number" not in payload:
+            response_code = payload.get("response_code")
+            _, message = _extract_error_fields(payload)
+            if (
+                response_code is not None
+                and (isinstance(response_code, bool) or response_code not in _STT_SUCCESS_CODES)
+            ) or message:
+                raise _build_classified_error(
+                    service_label="Viettel AI ANPR",
+                    http_status=None,
+                    code=response_code,
+                    message=message,
+                    secret=self._token,
+                )
+            _LOGGER.warning(
+                "Không tìm thấy trường 'number' trong phản hồi Viettel AI ANPR; cấu trúc khóa: %s",
+                describe_payload_structure(payload),
+            )
+            raise ViettelAIAPIError(
+                "Không đọc được kết quả nhận dạng biển số từ phản hồi Viettel AI"
+            )
+
+        raw_number = payload.get("number")
+        bien_so = "" if raw_number is None else str(raw_number).strip()
+        do_tin_cay = _parse_confidence(payload.get("confident"))
+        raw_desc = payload.get("description")
+        mo_ta = "" if raw_desc is None else str(raw_desc).strip()
+        raw_req_id = payload.get("request_id")
+        req_id = (
+            _sanitize_message(str(raw_req_id), self._token)
+            if raw_req_id is not None
+            else None
+        )
+        return PlateDetectionResult(
+            bien_so=bien_so,
+            do_tin_cay=do_tin_cay,
+            mo_ta=mo_ta,
+            request_id=req_id,
+            response_code=payload.get("response_code"),
+        )
+
+
+class ModelHubClient:
+    """OpenAI-compatible client for Viettel AI Model Hub TTS & STT APIs."""
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        api_key: str,
+        base_url: str = MODEL_HUB_BASE_URL,
+    ) -> None:
+        """Initialize the Model Hub client."""
+        self._session = session
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+        self._strip_extra_tts_params = False
+        self._logged_extra_params_fallback = False
+
+    def __repr__(self) -> str:
+        """Return a safe representation with the API key redacted."""
+        return f"ModelHubClient(base_url={self._base_url!r}, api_key='***')"
+
+    def _auth_headers(self, accept: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Accept": accept,
+        }
+
+    async def _post_tts(
+        self,
+        url: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, bytes, str]:
+        """Execute one Model Hub TTS HTTP request and return (status, raw, content_type)."""
+        timeout = aiohttp.ClientTimeout(total=TTS_TIMEOUT_SECONDS)
+        try:
+            async with self._session.post(
+                url,
+                headers=self._auth_headers("*/*"),
+                json=payload,
+                timeout=timeout,
+            ) as resp:
+                raw = await resp.read()
+                return (
+                    resp.status,
+                    raw,
+                    resp.headers.get("Content-Type", "").lower(),
+                )
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
+            raise ViettelAIConnectionError(
+                _sanitize_message(f"Lỗi kết nối Model Hub TTS: {err}", self._api_key)
+            ) from err
+
+    def _handle_tts_error_response(
+        self,
+        status: int,
+        raw: bytes,
+        content_type: str,
+    ) -> None:
+        """Inspect non-audio or error TTS response and raise a classified error."""
+        decoded_ok, decoded = _try_decode_json(raw)
+        if decoded_ok and isinstance(decoded, dict):
+            code, message, err_type = _extract_openai_error_fields(decoded)
+            raise _build_classified_error(
+                service_label="Model Hub TTS",
+                http_status=status if status >= 400 else None,
+                code=code,
+                message=message,
+                secret=self._api_key,
+                error_type=err_type,
+                auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+            )
+        if status in (401, 403, 402, 429):
+            raise _build_classified_error(
+                service_label="Model Hub TTS",
+                http_status=status,
+                code=None,
+                message=None,
+                secret=self._api_key,
+                auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+            )
+        if status >= 400:
+            raise ViettelAIAPIError(f"Lỗi Model Hub TTS (HTTP {status})")
+        if "application/json" in content_type:
+            raise ViettelAIAPIError("Model Hub TTS trả về phản hồi JSON không hợp lệ")
+
+    async def async_synthesize(
+        self,
+        text: str,
+        audio_format: str = DEFAULT_FORMAT,
+        voice: str = DEFAULT_VOICE,
+        speed: float = DEFAULT_SPEED,
+    ) -> bytes:
+        """Synthesize speech audio bytes via Model Hub /audio/speech."""
+        if audio_format not in (FORMAT_MP3, FORMAT_WAV):
+            raise ValueError(f"Unsupported audio format: {audio_format!r}")
+
+        url = f"{self._base_url}{MODEL_HUB_TTS_ENDPOINT}"
+        base_payload: dict[str, Any] = {
+            "model": MODEL_HUB_TTS_MODEL,
+            "input": text,
+            "response_format": audio_format,
+        }
+        payload = dict(base_payload)
+        sent_extra = False
+        if not self._strip_extra_tts_params:
+            if isinstance(voice, str) and voice.strip() and voice.strip() != DEFAULT_VOICE:
+                payload["voice"] = voice.strip()
+                sent_extra = True
+            if (
+                not isinstance(speed, bool)
+                and isinstance(speed, (int, float))
+                and math.isfinite(float(speed))
+                and not math.isclose(float(speed), DEFAULT_SPEED, abs_tol=1e-6)
+            ):
+                payload["speed"] = float(speed)
+                sent_extra = True
+
+        status, raw, content_type = await self._post_tts(url, payload)
+
+        if sent_extra and status == 400:
+            decoded_ok, decoded = _try_decode_json(raw)
+            code, message, err_type = (
+                _extract_openai_error_fields(decoded) if decoded_ok else (None, None, None)
+            )
+            if not _is_auth_error(status, code, err_type) and not _is_quota_or_expiry_error(
+                status, code, message, err_type
+            ):
+                retry_status, retry_raw, retry_ct = await self._post_tts(url, base_payload)
+                retry_looks_json = (
+                    "application/json" in retry_ct
+                    or retry_raw.lstrip().startswith(b"{")
+                )
+                if retry_status < 400 and not retry_looks_json and retry_raw:
+                    self._strip_extra_tts_params = True
+                    if not self._logged_extra_params_fallback:
+                        self._logged_extra_params_fallback = True
+                        _LOGGER.warning(
+                            "Model Hub TTS từ chối tham số voice/speed; tự động gửi lại không kèm các tham số này từ nay về sau"
+                        )
+                    return retry_raw
+                status, raw, content_type = retry_status, retry_raw, retry_ct
+
+        looks_like_json = "application/json" in content_type or raw.lstrip().startswith(
+            b"{"
+        )
+        if status >= 400 or looks_like_json:
+            self._handle_tts_error_response(status, raw, content_type)
+
+        if not raw:
+            raise ViettelAIAPIError("Model Hub TTS trả về dữ liệu âm thanh rỗng")
+
+        return raw
+
+    async def async_validate_api_key(self) -> None:
+        """Validate the configured Model Hub API key using a short TTS request."""
+        await self.async_synthesize(
+            text=VALIDATION_TEXT,
+            audio_format=DEFAULT_FORMAT,
+        )
+
+    async def async_recognize(
+        self,
+        wav_bytes: bytes,
+        filename: str = "audio.wav",
+    ) -> str:
+        """Transcribe WAV audio bytes to Vietnamese text via Model Hub /audio/transcriptions."""
+        url = f"{self._base_url}{MODEL_HUB_STT_ENDPOINT}"
+        form = aiohttp.FormData()
+        form.add_field("model", MODEL_HUB_STT_MODEL)
+        form.add_field(
+            "file",
+            wav_bytes,
+            filename=filename,
+            content_type="audio/wav",
+        )
+        form.add_field("language", DEFAULT_LANGUAGE)
+        timeout = aiohttp.ClientTimeout(total=STT_TIMEOUT_SECONDS)
+
+        try:
+            async with self._session.post(
+                url,
+                data=form,
+                headers=self._auth_headers("application/json"),
+                timeout=timeout,
+            ) as resp:
+                raw = await resp.read()
+                status = resp.status
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
+            raise ViettelAIConnectionError(
+                _sanitize_message(f"Lỗi kết nối Model Hub STT: {err}", self._api_key)
+            ) from err
+
+        if status in (401, 403, 402, 429):
+            decoded_ok, decoded = _try_decode_json(raw)
+            code, message, err_type = (
+                _extract_openai_error_fields(decoded) if decoded_ok else (None, None, None)
+            )
+            raise _build_classified_error(
+                service_label="Model Hub STT",
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._api_key,
+                error_type=err_type,
+                auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+            )
+
+        decoded_ok, payload = _try_decode_json(raw)
+        if not decoded_ok:
+            raise ViettelAIAPIError(
+                f"Phản hồi Model Hub STT không phải JSON hợp lệ (HTTP {status})"
+            )
+
+        if status >= 400:
+            code, message, err_type = _extract_openai_error_fields(payload)
+            raise _build_classified_error(
+                service_label="Model Hub STT",
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._api_key,
+                error_type=err_type,
+                auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+            )
+
+        if isinstance(payload, dict) and "error" in payload and payload.get("error"):
+            code, message, err_type = _extract_openai_error_fields(payload)
+            raise _build_classified_error(
+                service_label="Model Hub STT",
+                http_status=None,
+                code=code,
+                message=message,
+                secret=self._api_key,
+                error_type=err_type,
+                auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+            )
+
+        if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+            return payload["text"].strip()
+
+        text = extract_stt_text(payload)
+        if text is None:
+            _LOGGER.warning(
+                "Không tìm thấy văn bản trong phản hồi Model Hub STT; cấu trúc khóa: %s",
+                describe_payload_structure(payload),
+            )
+            raise ViettelAIAPIError(
+                "Không đọc được kết quả nhận dạng giọng nói từ phản hồi Model Hub"
             )
 
         return text

@@ -22,7 +22,8 @@ from custom_components.viettel_ai.api import (
     ViettelAIClient,
     ViettelAIConnectionError,
 )
-from custom_components.viettel_ai.const import CONF_TOKEN
+from custom_components.viettel_ai.const import CONF_TOKEN, SOURCE_TRAI_NGHIEM
+from custom_components.viettel_ai.providers import SourceRouter, TraiNghiemSource
 import custom_components.viettel_ai.stt as stt_module
 from custom_components.viettel_ai.stt import ViettelAISTTEntity
 
@@ -47,9 +48,15 @@ async def _chunk_stream(chunks: list[bytes]):
 
 def _make_stt_entity(client_session, base_url: str) -> ViettelAISTTEntity:
     entry = FakeConfigEntry(data={CONF_TOKEN: VALID_TEST_TOKEN})
+    client = ViettelAIClient(client_session, VALID_TEST_TOKEN, base_url=base_url)
     runtime = ViettelAIRuntimeData(
-        client=ViettelAIClient(client_session, VALID_TEST_TOKEN, base_url=base_url),
+        router=SourceRouter(
+            mode=SOURCE_TRAI_NGHIEM,
+            trai_nghiem=TraiNghiemSource(client),
+            secrets=(VALID_TEST_TOKEN,),
+        ),
         voices=[],
+        trai_nghiem_client=client,
     )
     return ViettelAISTTEntity(entry, runtime)
 
@@ -240,13 +247,19 @@ async def test_stt_connection_error_returns_error_without_token_leak(
     caplog.set_level(logging.DEBUG)
 
     class _FailingClient:
-        async def async_recognize(self, wav_bytes: bytes) -> str:
+        async def async_recognize(self, wav_bytes: bytes, filename: str = "audio.wav") -> str:
             raise ViettelAIConnectionError("connection reset")
 
     entry = FakeConfigEntry(data={CONF_TOKEN: VALID_TEST_TOKEN})
+    failing_client = _FailingClient()
     runtime = ViettelAIRuntimeData(
-        client=_FailingClient(),  # type: ignore[arg-type]
+        router=SourceRouter(
+            mode=SOURCE_TRAI_NGHIEM,
+            trai_nghiem=TraiNghiemSource(failing_client),  # type: ignore[arg-type]
+            secrets=(VALID_TEST_TOKEN,),
+        ),
         voices=[],
+        trai_nghiem_client=failing_client,  # type: ignore[arg-type]
     )
     entity = ViettelAISTTEntity(entry, runtime)
 

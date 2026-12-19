@@ -32,6 +32,7 @@ from .const import (
     SUPPORTED_LANGUAGES,
     TTS_MAX_CHARS,
 )
+from .providers import TTSOptions
 
 if TYPE_CHECKING:
     from . import ViettelAIRuntimeData
@@ -181,12 +182,14 @@ class ViettelAITTSEntity(TextToSpeechEntity):
         audio_chunks: list[bytes] = []
         try:
             for chunk in chunks:
-                audio_data = await self._runtime.client.async_synthesize(
-                    text=chunk,
-                    voice=voice,
-                    speed=speed,
-                    audio_format=audio_format,
-                    without_filter=without_filter,
+                audio_data = await self._runtime.router.tts(
+                    chunk,
+                    TTSOptions(
+                        voice=voice,
+                        speed=speed,
+                        audio_format=audio_format,
+                        without_filter=without_filter,
+                    ),
                 )
                 audio_chunks.append(audio_data)
         except ViettelAIError as err:

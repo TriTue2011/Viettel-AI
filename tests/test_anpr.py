@@ -1,0 +1,568 @@
+"""Tests for Viettel AI ANPR API client and Home Assistant service."""
+from __future__ import annotations
+
+import logging
+import os
+from unittest.mock import AsyncMock
+
+import aiohttp
+from aiohttp import web
+from homeassistant.const import Platform
+from homeassistant.core import SupportsResponse
+from homeassistant.exceptions import HomeAssistantError
+import pytest
+
+# Import conftest first so persistent_notification is loaded before camera
+# (avoids circular import in Home Assistant 2023.7.3).
+from .conftest import (
+    FakeConfigEntry,
+    FakeHass,
+    VALID_MODEL_HUB_KEY,
+    VALID_TEST_TOKEN,
+)
+
+from homeassistant.components import camera as ha_camera  # noqa: E402
+
+import custom_components.viettel_ai as integration  # noqa: E402
+from custom_components.viettel_ai.api import (  # noqa: E402
+    ModelHubClient,
+    PlateDetectionResult,
+    ViettelAIAPIError,
+    ViettelAIAuthError,
+    ViettelAIClient,
+    ViettelAIConnectionError,
+    ViettelAIQuotaError,
+)
+from custom_components.viettel_ai.const import (  # noqa: E402
+    ATTR_CAMERA_ENTITY_ID,
+    ATTR_ENTRY_ID,
+    ATTR_IMAGE_PATH,
+    CONF_MODEL_HUB_API_KEY,
+    CONF_SOURCE_MODE,
+    CONF_TOKEN,
+    DEFAULT_FORMAT,
+    DEFAULT_SPEED,
+    DEFAULT_VOICE,
+    DEFAULT_WITHOUT_FILTER,
+    DOMAIN,
+    EVENT_PLATE_DETECTED,
+    SERVICE_DETECT_PLATE,
+    SOURCE_MODEL_HUB,
+    SOURCE_TRAI_NGHIEM,
+)
+
+FAKE_JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00\x48\xff\xd9"
+FAKE_PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake"
+
+
+def _patch_clients(monkeypatch, client_session, fake_server) -> None:
+    monkeypatch.setattr(integration, "async_get_clientsession", lambda hass: client_session)
+    monkeypatch.setattr(
+        integration,
+        "ViettelAIClient",
+        lambda session, token: ViettelAIClient(
+            session, token, base_url=fake_server.base_url
+        ),
+    )
+    monkeypatch.setattr(
+        integration,
+        "ModelHubClient",
+        lambda session, api_key: ModelHubClient(
+            session, api_key, base_url=fake_server.model_hub_base_url
+        ),
+    )
+
+
+def _make_trial_entry(entry_id: str = "entry-anpr-001") -> FakeConfigEntry:
+    return FakeConfigEntry(
+        entry_id=entry_id,
+        data={CONF_TOKEN: VALID_TEST_TOKEN},
+        options={
+            CONF_SOURCE_MODE: SOURCE_TRAI_NGHIEM,
+            "voice": DEFAULT_VOICE,
+            "speed": DEFAULT_SPEED,
+            "format": DEFAULT_FORMAT,
+            "without_filter": DEFAULT_WITHOUT_FILTER,
+        },
+    )
+
+
+def _make_model_hub_entry(entry_id: str = "entry-mh-001") -> FakeConfigEntry:
+    return FakeConfigEntry(
+        entry_id=entry_id,
+        data={CONF_MODEL_HUB_API_KEY: VALID_MODEL_HUB_KEY},
+        options={
+            CONF_SOURCE_MODE: SOURCE_MODEL_HUB,
+            "voice": DEFAULT_VOICE,
+            "speed": DEFAULT_SPEED,
+            "format": DEFAULT_FORMAT,
+            "without_filter": DEFAULT_WITHOUT_FILTER,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_detect_plate_multipart_and_parses_result(
+    fake_viettel_server, client_session, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    client = ViettelAIClient(
+        client_session, VALID_TEST_TOKEN, base_url=fake_viettel_server.base_url
+    )
+
+    result = await client.async_detect_plate(
+        FAKE_JPEG_BYTES,
+        filename="front_gate.jpg",
+        content_type="image/jpeg",
+    )
+
+    assert isinstance(result, PlateDetectionResult)
+    assert result.bien_so == "30A-123.45"
+    assert result.do_tin_cay == 0.98
+    assert result.mo_ta == "Biển trắng ô tô"
+    assert result.request_id == "anpr-req-001"
+    assert result.response_code == 200
+
+    assert len(fake_viettel_server.requests) == 1
+    req = fake_viettel_server.requests[0]
+    assert req["method"] == "POST"
+    assert req["path"] == "/plate/detect_plate"
+    parts = req["multipart"]
+    assert parts["token"]["data"].decode("utf-8") == VALID_TEST_TOKEN
+    assert parts["file"]["filename"] == "front_gate.jpg"
+    assert parts["file"]["content_type"] == "image/jpeg"
+    assert parts["file"]["data"] == FAKE_JPEG_BYTES
+    assert VALID_TEST_TOKEN not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "payload", "expected_exc"),
+    [
+        (
+            400,
+            {
+                "code": 400,
+                "vi_message": f"Ảnh không hợp lệ {VALID_TEST_TOKEN}",
+                "en_message": "Invalid image",
+            },
+            ViettelAIAPIError,
+        ),
+        (
+            401,
+            {
+                "code": 401,
+                "vi_message": f"Token sai {VALID_TEST_TOKEN}",
+                "en_message": "Unauthorized",
+            },
+            ViettelAIAuthError,
+        ),
+        (
+            403,
+            {
+                "code": 403,
+                "vi_message": f"Không có quyền {VALID_TEST_TOKEN}",
+                "en_message": "Forbidden",
+            },
+            ViettelAIAuthError,
+        ),
+        (
+            402,
+            {
+                "code": 402,
+                "vi_message": f"Hết tiền {VALID_TEST_TOKEN}",
+                "en_message": "Payment required",
+            },
+            ViettelAIQuotaError,
+        ),
+        (
+            429,
+            {
+                "code": 429,
+                "vi_message": f"Quá giới hạn {VALID_TEST_TOKEN}",
+                "en_message": "Too many requests",
+            },
+            ViettelAIQuotaError,
+        ),
+        (
+            500,
+            {
+                "code": 500,
+                "vi_message": f"Lỗi nội bộ {VALID_TEST_TOKEN}",
+                "en_message": "Internal server error",
+            },
+            ViettelAIAPIError,
+        ),
+        (
+            200,
+            {
+                "code": 401,
+                "vi_message": f"Từ chối HTTP 200 {VALID_TEST_TOKEN}",
+                "en_message": "Invalid token",
+            },
+            ViettelAIAuthError,
+        ),
+        (
+            200,
+            {
+                "code": 429,
+                "vi_message": f"Hết quota {VALID_TEST_TOKEN}",
+                "en_message": "Quota exceeded",
+            },
+            ViettelAIQuotaError,
+        ),
+        (
+            200,
+            {
+                "code": 500,
+                "vi_message": f"Lỗi xử lý {VALID_TEST_TOKEN}",
+                "en_message": "Processing failed",
+            },
+            ViettelAIAPIError,
+        ),
+    ],
+)
+async def test_detect_plate_http_and_json_errors_no_token_leak(
+    fake_viettel_server, client_session, caplog, status, payload, expected_exc
+):
+    caplog.set_level(logging.DEBUG)
+
+    async def _error_handler(request, parts):
+        return web.json_response(payload, status=status)
+
+    fake_viettel_server.anpr_handler = _error_handler
+    client = ViettelAIClient(
+        client_session, VALID_TEST_TOKEN, base_url=fake_viettel_server.base_url
+    )
+
+    with pytest.raises(expected_exc) as exc_info:
+        await client.async_detect_plate(FAKE_JPEG_BYTES)
+
+    assert VALID_TEST_TOKEN not in str(exc_info.value)
+    assert VALID_TEST_TOKEN not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_detect_plate_missing_number_logs_structure_without_token(
+    fake_viettel_server, client_session, caplog
+):
+    caplog.set_level(logging.WARNING)
+    fake_viettel_server.anpr_response_payload = {
+        "unexpected_plate_key": {"foo": "bar"},
+        "token": VALID_TEST_TOKEN,
+    }
+    client = ViettelAIClient(
+        client_session, VALID_TEST_TOKEN, base_url=fake_viettel_server.base_url
+    )
+
+    with pytest.raises(ViettelAIAPIError):
+        await client.async_detect_plate(FAKE_JPEG_BYTES)
+
+    assert "unexpected_plate_key" in caplog.text
+    assert VALID_TEST_TOKEN not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_detect_plate_connection_error_sanitized(client_session, monkeypatch):
+    def _failing_post(*args, **kwargs):
+        raise aiohttp.ClientConnectionError(
+            f"connection refused token={VALID_TEST_TOKEN} Authorization: Bearer {VALID_TEST_TOKEN}"
+        )
+
+    monkeypatch.setattr(client_session, "post", _failing_post)
+    client = ViettelAIClient(client_session, VALID_TEST_TOKEN, base_url="http://127.0.0.1:9")
+
+    with pytest.raises(ViettelAIConnectionError) as exc_info:
+        await client.async_detect_plate(FAKE_JPEG_BYTES)
+
+    assert VALID_TEST_TOKEN not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_service_registration_and_unload_multiple_entries(
+    monkeypatch, fake_viettel_server, client_session
+):
+    entry1 = _make_trial_entry("entry-1")
+    entry2 = _make_trial_entry("entry-2")
+    hass = FakeHass([entry1, entry2])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+
+    assert await integration.async_setup_entry(hass, entry1) is True
+    reg = hass.services.get_registration(DOMAIN, SERVICE_DETECT_PLATE)
+    assert reg is not None
+    assert reg["supports_response"] == SupportsResponse.OPTIONAL
+
+    assert await integration.async_setup_entry(hass, entry2) is True
+    assert hass.services.has_service(DOMAIN, SERVICE_DETECT_PLATE) is True
+
+    # Unload first entry: service must remain registered because entry2 is active
+    assert await integration.async_unload_entry(hass, entry1) is True
+    assert hass.services.has_service(DOMAIN, SERVICE_DETECT_PLATE) is True
+
+    # Unload last entry: service must be removed
+    assert await integration.async_unload_entry(hass, entry2) is True
+    assert hass.services.has_service(DOMAIN, SERVICE_DETECT_PLATE) is False
+    hass.config_entries.async_forward_entry_setups.assert_any_await(
+        entry1, [Platform.TTS, Platform.STT, Platform.SENSOR]
+    )
+
+
+@pytest.mark.asyncio
+async def test_service_detect_plate_from_camera_returns_response_and_fires_event(
+    monkeypatch, fake_viettel_server, client_session, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    entry = _make_trial_entry()
+    hass = FakeHass([entry])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+
+    mock_get_image = AsyncMock(
+        return_value=ha_camera.Image(content_type="image/jpeg", content=FAKE_JPEG_BYTES)
+    )
+    monkeypatch.setattr(ha_camera, "async_get_image", mock_get_image)
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        SERVICE_DETECT_PLATE,
+        {ATTR_CAMERA_ENTITY_ID: "camera.cong_truoc"},
+        blocking=True,
+        return_response=True,
+    )
+
+    mock_get_image.assert_awaited_once_with(hass, "camera.cong_truoc")
+    assert response == {
+        "bien_so": "30A-123.45",
+        "do_tin_cay": 0.98,
+        "mo_ta": "Biển trắng ô tô",
+    }
+
+    anpr_requests = [
+        r for r in fake_viettel_server.requests if r["path"] == "/plate/detect_plate"
+    ]
+    assert len(anpr_requests) == 1
+    assert anpr_requests[0]["multipart"]["file"]["data"] == FAKE_JPEG_BYTES
+    assert anpr_requests[0]["multipart"]["file"]["content_type"] == "image/jpeg"
+    assert anpr_requests[0]["multipart"]["token"]["data"].decode("utf-8") == VALID_TEST_TOKEN
+
+    assert len(hass.bus.events) == 1
+    event_type, event_data = hass.bus.events[0]
+    assert event_type == EVENT_PLATE_DETECTED
+    assert event_data["camera_entity_id"] == "camera.cong_truoc"
+    assert event_data["bien_so"] == "30A-123.45"
+    assert event_data["do_tin_cay"] == 0.98
+    assert event_data["mo_ta"] == "Biển trắng ô tô"
+    assert VALID_TEST_TOKEN not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_service_detect_plate_from_allowed_path(
+    monkeypatch, fake_viettel_server, client_session, tmp_path, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    image_file = allowed_dir / "xe_vao.png"
+    image_file.write_bytes(FAKE_PNG_BYTES)
+
+    entry = _make_trial_entry()
+    hass = FakeHass([entry], allowed_paths=[str(allowed_dir)])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        SERVICE_DETECT_PLATE,
+        {ATTR_IMAGE_PATH: str(image_file)},
+        blocking=True,
+        return_response=True,
+    )
+
+    assert response == {
+        "bien_so": "30A-123.45",
+        "do_tin_cay": 0.98,
+        "mo_ta": "Biển trắng ô tô",
+    }
+
+    anpr_requests = [
+        r for r in fake_viettel_server.requests if r["path"] == "/plate/detect_plate"
+    ]
+    assert len(anpr_requests) == 1
+    assert anpr_requests[0]["multipart"]["file"]["data"] == FAKE_PNG_BYTES
+    assert anpr_requests[0]["multipart"]["file"]["filename"] == "xe_vao.png"
+    assert anpr_requests[0]["multipart"]["file"]["content_type"] == "image/png"
+
+    assert len(hass.bus.events) == 1
+    event_type, event_data = hass.bus.events[0]
+    assert event_type == EVENT_PLATE_DETECTED
+    assert event_data["bien_so"] == "30A-123.45"
+    assert event_data[ATTR_IMAGE_PATH] == str(image_file)
+    assert VALID_TEST_TOKEN not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_service_blocks_path_outside_allowed_dirs(
+    monkeypatch, fake_viettel_server, client_session, tmp_path
+):
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+    secret_file = outside_dir / "private.jpg"
+    secret_file.write_bytes(FAKE_JPEG_BYTES)
+
+    entry = _make_trial_entry()
+    hass = FakeHass([entry], allowed_paths=[str(allowed_dir)])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+    fake_viettel_server.requests.clear()
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DETECT_PLATE,
+            {ATTR_IMAGE_PATH: str(secret_file)},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert fake_viettel_server.requests == []
+    assert hass.bus.events == []
+
+
+@pytest.mark.asyncio
+async def test_service_blocks_symlink_escaping_allowed_dir(
+    monkeypatch, fake_viettel_server, client_session, tmp_path
+):
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+    target_file = outside_dir / "secret.jpg"
+    target_file.write_bytes(FAKE_JPEG_BYTES)
+    symlink_path = allowed_dir / "escape.jpg"
+    os.symlink(target_file, symlink_path)
+
+    entry = _make_trial_entry()
+    hass = FakeHass([entry], allowed_paths=[str(allowed_dir)])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+    fake_viettel_server.requests.clear()
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DETECT_PLATE,
+            {ATTR_IMAGE_PATH: str(symlink_path)},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert fake_viettel_server.requests == []
+    assert hass.bus.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401, 500])
+async def test_service_api_errors_raise_ha_error_without_token_leak(
+    monkeypatch, fake_viettel_server, client_session, caplog, status
+):
+    caplog.set_level(logging.DEBUG)
+
+    async def _fail_handler(request, parts):
+        return web.json_response(
+            {
+                "code": status,
+                "vi_message": f"Lỗi ANPR {status} với token {VALID_TEST_TOKEN}",
+            },
+            status=status,
+        )
+
+    fake_viettel_server.anpr_handler = _fail_handler
+    entry = _make_trial_entry()
+    hass = FakeHass([entry])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+
+    monkeypatch.setattr(
+        ha_camera,
+        "async_get_image",
+        AsyncMock(
+            return_value=ha_camera.Image(
+                content_type="image/jpeg", content=FAKE_JPEG_BYTES
+            )
+        ),
+    )
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DETECT_PLATE,
+            {ATTR_CAMERA_ENTITY_ID: "camera.san"},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert VALID_TEST_TOKEN not in str(exc_info.value)
+    assert VALID_TEST_TOKEN not in caplog.text
+    assert hass.bus.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_data",
+    [
+        {},
+        {
+            ATTR_CAMERA_ENTITY_ID: "camera.cong",
+            ATTR_IMAGE_PATH: "/tmp/plate.jpg",
+        },
+        {ATTR_CAMERA_ENTITY_ID: "sensor.khong_phai_camera"},
+    ],
+)
+async def test_service_invalid_arguments_raise_ha_error(
+    monkeypatch, fake_viettel_server, client_session, tmp_path, service_data
+):
+    entry = _make_trial_entry()
+    hass = FakeHass([entry], allowed_paths=[str(tmp_path)])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+    fake_viettel_server.requests.clear()
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DETECT_PLATE,
+            service_data,
+            blocking=True,
+            return_response=True,
+        )
+
+    assert fake_viettel_server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_service_requires_trai_nghiem_token_not_only_model_hub(
+    monkeypatch, fake_viettel_server, client_session
+):
+    mh_entry = _make_model_hub_entry()
+    hass = FakeHass([mh_entry])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, mh_entry) is True
+    fake_viettel_server.requests.clear()
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DETECT_PLATE,
+            {
+                ATTR_CAMERA_ENTITY_ID: "camera.cong",
+                ATTR_ENTRY_ID: mh_entry.entry_id,
+            },
+            blocking=True,
+            return_response=True,
+        )
+
+    assert "Trải nghiệm" in str(exc_info.value)
+    assert VALID_MODEL_HUB_KEY not in str(exc_info.value)
+    assert fake_viettel_server.requests == []

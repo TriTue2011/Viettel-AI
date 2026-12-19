@@ -1,8 +1,10 @@
 """Shared pytest fixtures and Home Assistant test shims for viettel_ai."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import io
+import os
 import sys
 import types
 from typing import Any
@@ -12,6 +14,7 @@ import wave
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from homeassistant.core import ServiceCall, SupportsResponse
 import pytest_asyncio
 
 # HA 2023.7.3 in the local test environment imports mutagen inside
@@ -34,6 +37,7 @@ import homeassistant.components.stt  # noqa: E402, F401
 import homeassistant.components.tts  # noqa: E402, F401
 
 VALID_TEST_TOKEN = "TEST_SECRET_TOKEN_12345"
+VALID_MODEL_HUB_KEY = "TEST_SECRET_MODEL_HUB_KEY_67890"
 
 
 def make_wav_bytes(
@@ -79,20 +83,40 @@ def make_id3v1_tag(title: bytes = b"ViettelTest") -> bytes:
 
 @dataclass
 class FakeViettelServer:
-    """In-memory fake Viettel AI API server backed by aiohttp TestServer."""
+    """In-memory fake Viettel AI API server (Trải nghiệm, Model Hub, ANPR)."""
 
     server: TestServer
     valid_token: str = VALID_TEST_TOKEN
+    valid_model_hub_key: str = VALID_MODEL_HUB_KEY
     requests: list[dict[str, Any]] = field(default_factory=list)
     tts_handler: Any = None
     voices_handler: Any = None
     stt_handler: Any = None
+    model_hub_tts_handler: Any = None
+    model_hub_stt_handler: Any = None
+    anpr_handler: Any = None
     tts_request_id: str = "req-test-001"
     stt_response_payload: dict[str, Any] = field(
         default_factory=lambda: {
             "code": 200,
             "message": "success",
             "response": {"result": "xin chào việt nam"},
+        }
+    )
+    model_hub_stt_payload: dict[str, Any] = field(
+        default_factory=lambda: {"text": "xin chào từ model hub"}
+    )
+    anpr_response_payload: dict[str, Any] = field(
+        default_factory=lambda: {
+            "number": "30A-123.45",
+            "confident": 0.98,
+            "description": "Biển trắng ô tô",
+            "request_id": "anpr-req-001",
+            "response_code": 200,
+            "model": "plate-v1",
+            "start_time": 100.0,
+            "end_time": 100.2,
+            "elapsed_time": 0.2,
         }
     )
     voices_payload: Any = field(
@@ -105,6 +129,14 @@ class FakeViettelServer:
     @property
     def base_url(self) -> str:
         return str(self.server.make_url("")).rstrip("/")
+
+    @property
+    def model_hub_base_url(self) -> str:
+        return f"{self.base_url}/model-as-a-service/v1"
+
+    def _is_valid_bearer(self, request: web.Request) -> bool:
+        auth = request.headers.get("Authorization", "")
+        return auth == f"Bearer {self.valid_model_hub_key}"
 
     async def handle_tts(self, request: web.Request) -> web.StreamResponse:
         body = await request.json()
@@ -196,6 +228,116 @@ class FakeViettelServer:
             )
         return web.json_response(self.stt_response_payload, status=200)
 
+    async def handle_model_hub_tts(self, request: web.Request) -> web.StreamResponse:
+        body = await request.json()
+        self.requests.append(
+            {
+                "method": request.method,
+                "path": request.path,
+                "query": dict(request.query),
+                "headers": dict(request.headers),
+                "json": body,
+            }
+        )
+        if self.model_hub_tts_handler is not None:
+            return await self.model_hub_tts_handler(request, body)
+
+        if not self._is_valid_bearer(request):
+            return web.json_response(
+                {
+                    "error": {
+                        "message": "Invalid API key",
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                    }
+                },
+                status=401,
+            )
+
+        if body.get("response_format") == "wav":
+            pcm = (body.get("input", "a").encode("utf-8")[:16].ljust(16, b"\x00")) * 2
+            audio = make_wav_bytes(pcm_data=pcm)
+            content_type = "audio/wav"
+        else:
+            audio = make_mp3_frame(body.get("input", "a").encode("utf-8")[:16])
+            content_type = "audio/mpeg"
+
+        return web.Response(
+            body=audio,
+            status=200,
+            headers={"Content-Type": content_type},
+        )
+
+    async def handle_model_hub_stt(self, request: web.Request) -> web.StreamResponse:
+        reader = await request.multipart()
+        parts: dict[str, dict[str, Any]] = {}
+        async for part in reader:
+            data = await part.read()
+            parts[part.name or ""] = {
+                "filename": part.filename,
+                "content_type": part.headers.get("Content-Type"),
+                "data": data,
+            }
+        self.requests.append(
+            {
+                "method": request.method,
+                "path": request.path,
+                "query": dict(request.query),
+                "headers": dict(request.headers),
+                "multipart": parts,
+            }
+        )
+        if self.model_hub_stt_handler is not None:
+            return await self.model_hub_stt_handler(request, parts)
+
+        if not self._is_valid_bearer(request):
+            return web.json_response(
+                {
+                    "error": {
+                        "message": "Invalid API key",
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                    }
+                },
+                status=401,
+            )
+        return web.json_response(self.model_hub_stt_payload, status=200)
+
+    async def handle_anpr(self, request: web.Request) -> web.StreamResponse:
+        reader = await request.multipart()
+        parts: dict[str, dict[str, Any]] = {}
+        async for part in reader:
+            data = await part.read()
+            parts[part.name or ""] = {
+                "filename": part.filename,
+                "content_type": part.headers.get("Content-Type"),
+                "data": data,
+            }
+        self.requests.append(
+            {
+                "method": request.method,
+                "path": request.path,
+                "query": dict(request.query),
+                "headers": dict(request.headers),
+                "multipart": parts,
+            }
+        )
+        if self.anpr_handler is not None:
+            return await self.anpr_handler(request, parts)
+
+        token_part = parts.get("token", {})
+        token_val = token_part.get("data", b"").decode("utf-8")
+        if token_val != self.valid_token:
+            return web.json_response(
+                {
+                    "code": 401,
+                    "vi_message": "Token không hợp lệ",
+                    "en_message": "Invalid token",
+                },
+                status=401,
+            )
+        return web.json_response(self.anpr_response_payload, status=200)
+
 
 @pytest_asyncio.fixture
 async def fake_viettel_server():
@@ -211,10 +353,22 @@ async def fake_viettel_server():
     async def _stt(request: web.Request) -> web.StreamResponse:
         return await holder["srv"].handle_stt(request)
 
+    async def _mh_tts(request: web.Request) -> web.StreamResponse:
+        return await holder["srv"].handle_model_hub_tts(request)
+
+    async def _mh_stt(request: web.Request) -> web.StreamResponse:
+        return await holder["srv"].handle_model_hub_stt(request)
+
+    async def _anpr(request: web.Request) -> web.StreamResponse:
+        return await holder["srv"].handle_anpr(request)
+
     app = web.Application()
     app.router.add_post("/tts/speech_synthesis", _tts)
     app.router.add_get("/tts/voices", _voices)
     app.router.add_post("/asr/recognize", _stt)
+    app.router.add_post("/model-as-a-service/v1/audio/speech", _mh_tts)
+    app.router.add_post("/model-as-a-service/v1/audio/transcriptions", _mh_stt)
+    app.router.add_post("/plate/detect_plate", _anpr)
 
     async with TestServer(app) as server:
         srv = FakeViettelServer(server=server)
@@ -287,10 +441,113 @@ class FakeConfigEntriesManager:
         return [e for e in self._entries.values() if e.domain == domain]
 
 
-class FakeHass:
-    """Minimal HomeAssistant double for testing lifecycle and flows."""
+class FakeServiceRegistry:
+    """Minimal Home Assistant service registry double."""
 
-    def __init__(self, entries: list[FakeConfigEntry] | None = None) -> None:
+    def __init__(self) -> None:
+        self._services: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def async_register(
+        self,
+        domain: str,
+        service: str,
+        service_func: Callable[..., Any],
+        schema: Any = None,
+        supports_response: SupportsResponse = SupportsResponse.NONE,
+    ) -> None:
+        self._services[(domain, service)] = {
+            "func": service_func,
+            "schema": schema,
+            "supports_response": supports_response,
+        }
+
+    def async_remove(self, domain: str, service: str) -> None:
+        self._services.pop((domain, service), None)
+
+    def has_service(self, domain: str, service: str) -> bool:
+        return (domain, service) in self._services
+
+    def get_registration(self, domain: str, service: str) -> dict[str, Any] | None:
+        return self._services.get((domain, service))
+
+    async def async_call(
+        self,
+        domain: str,
+        service: str,
+        service_data: dict[str, Any] | None = None,
+        *,
+        blocking: bool = False,
+        return_response: bool = False,
+    ) -> Any:
+        entry = self._services.get((domain, service))
+        if entry is None:
+            raise KeyError(f"Service {domain}.{service} not registered")
+        schema = entry["schema"]
+        data = dict(service_data or {})
+        if schema is not None:
+            data = schema(data)
+        supports = entry["supports_response"]
+        if return_response and supports == SupportsResponse.NONE:
+            raise ValueError(f"Service {domain}.{service} does not support responses")
+        call = ServiceCall(
+            domain,
+            service,
+            data,
+            return_response=return_response,
+        )
+        return await entry["func"](call)
+
+
+class FakeEventBus:
+    """Minimal event bus double capturing fired events."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, Any]]] = []
+
+    def async_fire(self, event_type: str, event_data: dict[str, Any] | None = None) -> None:
+        self.events.append((event_type, dict(event_data or {})))
+
+
+class FakeConfig:
+    """Minimal hass.config double supporting is_allowed_path."""
+
+    def __init__(self, allowed_paths: list[str] | None = None) -> None:
+        self.allowed_paths: list[str] = [
+            os.path.realpath(p) for p in (allowed_paths or [])
+        ]
+
+    def is_allowed_path(self, path: str) -> bool:
+        if not self.allowed_paths:
+            return False
+        real_target = os.path.realpath(path)
+        for allowed in self.allowed_paths:
+            try:
+                if os.path.commonpath([allowed, real_target]) == allowed:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+
+class FakeHass:
+    """Minimal HomeAssistant double for testing lifecycle, services, sensors, and flows."""
+
+    def __init__(
+        self,
+        entries: list[FakeConfigEntry] | None = None,
+        *,
+        allowed_paths: list[str] | None = None,
+    ) -> None:
         self.data: dict[str, Any] = {}
         self.config_entries = FakeConfigEntriesManager(entries)
         self.states = MagicMock()
+        self.services = FakeServiceRegistry()
+        self.bus = FakeEventBus()
+        self.config = FakeConfig(allowed_paths)
+
+    async def async_add_executor_job(self, target: Callable[..., Any], *args: Any) -> Any:
+        return target(*args)
+
+    def async_run_hass_job(self, hassjob: Any, *args: Any) -> Any:
+        target = getattr(hassjob, "target", hassjob)
+        return target(*args)
