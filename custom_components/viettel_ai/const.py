@@ -70,7 +70,7 @@ DEFAULT_VOICES: tuple[tuple[str, str], ...] = (
     ("hcm-minhquan", "Minh Quân — Nam miền Nam"),
     ("hn-thanhphuong", "Thanh Phương — Nữ miền Bắc"),
     ("hn-namkhanh", "Nam Khánh — Nam miền Bắc"),
-    ("hn-leyen", "Lê Yến — Nữ miền Bắc"),
+    ("hn-leyen", "Lê Yến — Nữ miền Nam"),
     ("hn-tienquan", "Tiến Quân — Nam miền Bắc"),
     ("hcm-thuyduyen", "Thùy Duyên — Nữ miền Nam"),
 )

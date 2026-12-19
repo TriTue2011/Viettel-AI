@@ -148,6 +148,11 @@ def _parse_voices_payload(payload: Any) -> list[tuple[str, str]]:
                 code = _first_non_empty_str(item, _VOICE_CODE_KEYS)
                 if code:
                     name = _first_non_empty_str(item, _VOICE_NAME_KEYS)
+                    # 19/12 chủ máy «có giọng miền nam nhưng sao tôi không thấy»: tên API chỉ là «Diễm My chất lượng
+                    # cao», vùng miền nằm ở «description» ⇒ ghép vào để danh sách giọng trong HA thấy được Bắc/Trung/Nam.
+                    desc = item.get("description")
+                    if name and isinstance(desc, str) and desc.strip() and desc.strip() not in name:
+                        name = f"{name.strip()} — {desc.strip()}"
                     _add(code, name)
             elif isinstance(item, str):
                 _add(item, None)
