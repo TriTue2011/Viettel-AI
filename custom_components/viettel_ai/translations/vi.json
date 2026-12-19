@@ -1,0 +1,44 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Thiết lập Viettel AI",
+        "description": "Nhập mã token API của Viettel AI để bật chuyển văn bản thành giọng nói (TTS) và nhận dạng giọng nói (STT) tiếng Việt. Lấy token tại https://viettelai.vn/dashboard/token.",
+        "data": {
+          "token": "Mã API token"
+        },
+        "data_description": {
+          "token": "Token Viettel AI lấy từ https://viettelai.vn/dashboard/token. Mã sẽ được kiểm tra bằng một yêu cầu TTS ngắn và chỉ lưu trong Home Assistant."
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Mã API token không hợp lệ hoặc không có quyền truy cập. Vui lòng kiểm tra lại token tại https://viettelai.vn/dashboard/token.",
+      "cannot_connect": "Không thể kết nối đến dịch vụ Viettel AI. Vui lòng kiểm tra kết nối mạng và thử lại.",
+      "unknown": "Đã xảy ra lỗi không xác định. Vui lòng thử lại sau."
+    },
+    "abort": {
+      "already_configured": "Viettel AI đã được cấu hình rồi."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tuỳ chọn Viettel AI",
+        "description": "Cấu hình các thiết lập mặc định cho tính năng chuyển văn bản thành giọng nói (TTS) của Viettel AI.",
+        "data": {
+          "voice": "Giọng đọc mặc định",
+          "speed": "Tốc độ đọc",
+          "format": "Định dạng âm thanh",
+          "without_filter": "Tắt bộ lọc âm thanh (without_filter)"
+        },
+        "data_description": {
+          "voice": "Giọng tiếng Việt mặc định khi không chỉ định tuỳ chọn voice trong lệnh gọi TTS.",
+          "speed": "Hệ số tốc độ đọc trong khoảng từ 0.8 (chậm hơn) đến 1.2 (nhanh hơn).",
+          "format": "Định dạng tệp âm thanh trả về từ Viettel AI (mp3 hoặc wav).",
+          "without_filter": "Bỏ qua bộ lọc hậu xử lý của Viettel AI khi tổng hợp giọng nói. Chỉ bật nếu bạn muốn âm thanh thô chưa qua lọc."
+        }
+      }
+    }
+  }
+}

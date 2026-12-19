@@ -1,0 +1,44 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Viettel AI",
+        "description": "Enter your Viettel AI API token to enable Vietnamese Text-to-Speech (TTS) and Speech-to-Text (STT). You can get a token at https://viettelai.vn/dashboard/token.",
+        "data": {
+          "token": "API token"
+        },
+        "data_description": {
+          "token": "Your Viettel AI token from https://viettelai.vn/dashboard/token. It is verified with a short TTS request and stored only in Home Assistant."
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Invalid or unauthorized API token. Please check your token at https://viettelai.vn/dashboard/token.",
+      "cannot_connect": "Unable to connect to the Viettel AI service. Please check your internet connection and try again.",
+      "unknown": "An unexpected error occurred. Please try again later."
+    },
+    "abort": {
+      "already_configured": "Viettel AI is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Viettel AI options",
+        "description": "Configure the default settings used for Viettel AI text-to-speech synthesis.",
+        "data": {
+          "voice": "Default voice",
+          "speed": "Speech speed",
+          "format": "Audio format",
+          "without_filter": "Disable prosody filter (without_filter)"
+        },
+        "data_description": {
+          "voice": "Default Vietnamese voice used when no voice option is specified in a TTS call.",
+          "speed": "Playback speed multiplier between 0.8 (slower) and 1.2 (faster).",
+          "format": "Output audio format returned by Viettel AI (mp3 or wav).",
+          "without_filter": "Skip Viettel AI's post-processing filter when synthesizing speech. Enable only if you want raw output audio."
+        }
+      }
+    }
+  }
+}
