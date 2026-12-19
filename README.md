@@ -1,11 +1,17 @@
-# Viettel AI TTS, STT & Nhận dạng biển số cho Home Assistant
+# Viettel AI cho Home Assistant
 
-Custom component `viettel_ai` tích hợp dịch vụ **chuyển văn bản thành giọng nói (TTS)**, **nhận dạng giọng nói (STT)** tiếng Việt và **nhận dạng biển số xe (ANPR)** thông qua API [Viettel AI](https://viettelai.vn).
+Giọng đọc tiếng Việt (TTS), nhận dạng giọng nói (STT) và nhận dạng biển số xe bằng [Viettel AI](https://viettelai.vn/) — dùng được cả **gói Trải nghiệm** (miễn phí) lẫn **Model Hub** (trả bằng credit), tự chuyển nguồn khi gói Trải nghiệm hết hạn mức.
 
-- Hỗ trợ mục tiêu **Home Assistant 2026.12.2** (tương thích ngược theo `hacs.json`).
-- Tích hợp đầy đủ với **Assist pipeline** (cả STT và TTS).
-- Hỗ trợ song song hai nhóm khoá riêng biệt (**Token gói Trải nghiệm** và **API key Model Hub**), mỗi nhóm chứa **nhiều khoá** với cơ chế tự động chuyển khoá/nguồn dự phòng chung cho TTS, STT và ANPR.
-- Không yêu cầu thư viện Python bên ngoài (`requirements: []`), sử dụng sẵn `aiohttp` của Home Assistant.
+[![Mở trong HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=TriTue2011&repository=Viettel-AI&category=integration)
+[![Thêm tích hợp](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=viettel_ai)
+
+## 1. Đăng ký và lấy khoá
+
+1. Đăng ký tài khoản tại **https://viettelai.vn/** (đăng nhập bằng số điện thoại hoặc email).
+2. **Token gói Trải nghiệm** (miễn phí, có hạn mức và ngày hết hạn): vào **https://viettelai.vn/dashboard/service**, kích hoạt các dịch vụ *Text To Speech*, *Speech To Text*, *ANPR* (biển số), rồi lấy token ở mục Token của trang quản lý.
+3. **API key Model Hub** (không bắt buộc — dùng khi gói Trải nghiệm hết): vào **https://viettelai.vn/model-as-a-service/ui/**, mua gói (Basic là đủ cho gia đình), tạo API key.
+
+Giữ token/API key bí mật. Tích hợp chỉ lưu chúng trong cấu hình Home Assistant, không ghi ra nhật ký.
 
 ## Hai nhóm khoá API được hỗ trợ
 
@@ -22,12 +28,15 @@ Mỗi nhóm là một **danh sách nhiều khoá**. Mỗi khoá gồm:
 
 ## Cài đặt
 
+> Nút **Thêm tích hợp** ở đầu trang mở thẳng màn hình thêm Viettel AI trên Home Assistant của bạn (sau khi đã cài và khởi động lại).
+
+
 ### Cách 1: Cài qua HACS (Custom repository)
 
-1. Mở **HACS** trên giao diện Home Assistant.
+1. Bấm nút **Mở trong HACS** ở đầu trang (nhanh nhất), hoặc mở **HACS** trên giao diện Home Assistant.
 2. Nhấn biểu tượng menu (⋮) ở góc trên bên phải → chọn **Custom repositories**.
-3. Nhập đường dẫn repository: `https://github.com/TriTue2011/ha-viettel-ai` và chọn Category là **Integration**.
-4. Nhấn **Add**, sau đó tìm **Viettel AI TTS & STT** và nhấn **Download**.
+3. Nhập đường dẫn repository: `https://github.com/TriTue2011/Viettel-AI` và chọn Category là **Integration**.
+4. Nhấn **Add**, sau đó tìm **Viettel AI** và nhấn **Download**.
 5. Khởi động lại Home Assistant.
 
 ### Cách 2: Cài thủ công
@@ -238,3 +247,27 @@ Từ thư mục gốc repository, chạy:
 ```bash
 pytest
 ```
+
+## Trợ lý hội thoại và AI Task (dùng tích hợp Local OpenAI LLM)
+
+Model Hub của Viettel theo chuẩn OpenAI, nên phần trợ lý hội thoại và AI Task dùng tích hợp có sẵn [Local OpenAI LLM](https://github.com/luuquangvu/hass_local_openai_llm) (cài qua HACS):
+
+1. Thêm tích hợp **Local OpenAI LLM**: Base URL `https://viettelai.vn/model-as-a-service/v1`, API key = API key Model Hub.
+2. **Add conversation agent** (trợ lý điều khiển nhà):
+   - Model **VAI-1.3** — Viettel đã gắn sẵn tra cứu luật Việt Nam, văn bản và đọc PDF (MCP) vào mô hình, không cần cấu hình thêm.
+   - LLM API: **Assist**; Temperature **~0,3** (1,0 dễ trả lời lan man, gọi nhầm thiết bị).
+   - Prompt tiếng Việt, ví dụ: «Bạn là trợ lý giọng nói của ngôi nhà. Trả lời ngắn gọn bằng tiếng Việt, không dùng ký hiệu. Khi được nhờ điều khiển thiết bị thì gọi công cụ của Home Assistant.»
+   - Nếu nói «bật đèn phòng khách» mà chỉ nhận câu trả lời chữ: tắt *parallel tool calls* rồi thử lại; vẫn không được thì đổi model sang Qwen3 bản lớn.
+3. **Add AI task** cho văn bản: model VAI-1.3, Temperature ~0,7, **bỏ tích «Generate images»** (Viettel không có mô hình tạo ảnh), bỏ «Support attachments» (VAI-1.3 không đọc ảnh).
+4. **Add AI task** cho camera: model **Qwen3-VL-32B-Instruct-FP8** (đọc được ảnh), bật «Support attachments», **bỏ tích «Generate images»**, Temperature **~0,3**.
+
+   ```yaml
+   action: ai_task.generate_data
+   data:
+     entity_id: ai_task.camera   # kiểm tên thật trong danh sách thực thể
+     task_name: xem cổng
+     instructions: "Mô tả ngắn bằng tiếng Việt: có người hay xe trước cổng không?"
+     attachments:
+       - media_content_id: media-source://camera/camera.cong_truoc
+         media_content_type: image/jpeg
+   ```
