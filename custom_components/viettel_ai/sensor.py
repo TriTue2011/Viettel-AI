@@ -37,7 +37,7 @@ async def async_setup_entry(
                 operation=OP_TTS,
                 name="Viettel AI Nguồn TTS",
                 unique_id_suffix="nguon_tts",
-                icon="mdi:text-to-speech",
+                icon="mdi:account-voice",
             ),
             ViettelAISourceSensor(
                 config_entry=config_entry,
