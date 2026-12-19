@@ -155,8 +155,14 @@ class ViettelAITTSEntity(TextToSpeechEntity):
         """Return supported Vietnamese voices for the given language."""
         if not language or language.lower().replace("_", "-").split("-")[0] != "vi":
             return None
+        # Xếp theo vùng như trang Viettel: Miền Bắc → Miền Trung → Miền Nam (giữ thứ tự gốc trong mỗi vùng).
+        def _vung(item: tuple[str, str]) -> int:
+            ten = item[1].lower()
+            return 0 if "bắc" in ten else 1 if "trung" in ten else 2 if "nam" in ten.split("—")[-1] else 3
+
         return [
-            Voice(voice_id=code, name=name) for code, name in self._runtime.voices
+            Voice(voice_id=code, name=name)
+            for code, name in sorted(self._runtime.voices, key=_vung)
         ]
 
     async def async_get_tts_audio(
