@@ -190,15 +190,15 @@ class TestModelHubClientTTS:
             "model": "vai-tts",
             "input": "xin chào model hub",
             "response_format": audio_format,
+            "voice": DEFAULT_VOICE,  # Model Hub bắt buộc voice (đo thật 19/12)
         }
-        assert "voice" not in req["json"]
         assert "speed" not in req["json"]
 
     @pytest.mark.parametrize(
         ("voice", "speed", "expected_extras"),
         [
             ("hcm-diemmy", DEFAULT_SPEED, {"voice": "hcm-diemmy"}),
-            (DEFAULT_VOICE, 1.1, {"speed": 1.1}),
+            (DEFAULT_VOICE, 1.1, {"voice": DEFAULT_VOICE, "speed": 1.1}),
             ("hcm-diemmy", 0.9, {"voice": "hcm-diemmy", "speed": 0.9}),
         ],
     )
@@ -234,7 +234,7 @@ class TestModelHubClientTTS:
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         async def _reject_extras(_req: web.Request, body: dict[str, Any]) -> web.Response:
-            if "voice" in body or "speed" in body:
+            if "speed" in body:
                 return web.json_response(
                     {
                         "error": {
@@ -284,7 +284,7 @@ class TestModelHubClientTTS:
         assert "voice" in fake_viettel_server.requests[0]["json"]
         assert "speed" in fake_viettel_server.requests[0]["json"]
         for req in fake_viettel_server.requests[1:]:
-            assert "voice" not in req["json"]
+            assert "voice" in req["json"]  # voice bắt buộc, không bao giờ bỏ
             assert "speed" not in req["json"]
 
         warning_records = [

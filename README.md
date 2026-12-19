@@ -170,6 +170,37 @@ Integration đăng ký dịch vụ `viettel_ai.nhan_dang_bien_so` (có hỗ tr�
 
 > **Lưu ý chi phí / hạn mức:** Dịch vụ này **chỉ chạy theo yêu cầu** (khi được gọi từ automation, script hoặc người dùng). Integration **không** tự động quét camera định kỳ nhằm tránh tốn hạn mức API.
 
+### Thử nhanh trên giao diện
+**Công cụ nhà phát triển → Hành động** → chọn **Viettel AI: Nhận dạng biển số xe** → chọn camera → bấm **Thực hiện hành động**. Kết quả hiện ngay bên dưới, ví dụ:
+
+```yaml
+bien_so: 29A00003
+do_tin_cay: 1
+mo_ta: "orientation: NO_ROTATE, crop_image: False, detector_name: yoloV5, number: 29A00003"
+```
+
+> Ảnh phải thấy **cả xe lẫn biển số**. Ảnh chỉ có tấm biển (cắt sát) hoặc không có biển thì Viettel trả lỗi «Không nhận ra xe/biển số trong ảnh». Biển số trả về viết liền, không dấu gạch/chấm (`29A00003`).
+
+### Dùng qua trợ lý AI (LLM)
+Trợ lý hội thoại (Local OpenAI LLM, OpenAI, Gemini… có bật **Assist**) không gọi trực tiếp dịch vụ này được, nhưng gọi được **script đã chia sẻ cho Assist**. Tạo script:
+
+```yaml
+alias: Đọc biển số xe trước cổng
+description: >-
+  Chụp camera cổng và đọc biển số xe đang đứng trước cổng. Dùng khi được hỏi
+  xe nào đang ở cổng, biển số xe trước cổng là gì.
+sequence:
+  - action: viettel_ai.nhan_dang_bien_so
+    data:
+      camera_entity_id: camera.cong_truoc
+    response_variable: kq
+  - stop: Đã đọc biển số
+    response_variable: kq
+mode: single
+```
+
+Rồi **Cài đặt → Trợ lý giọng nói → Chia sẻ** (Expose) → bật script này. Hỏi trợ lý «xe nào đang ở cổng?» là trợ lý tự chạy script và đọc kết quả. Phần *description* quyết định khi nào trợ lý gọi script — viết rõ việc nó làm.
+
 ### Ví dụ gọi dịch vụ nhận dạng biển số
 
 ```yaml
@@ -271,3 +302,17 @@ Model Hub của Viettel theo chuẩn OpenAI, nên phần trợ lý hội thoại
        - media_content_id: media-source://camera/camera.cong_truoc
          media_content_type: image/jpeg
    ```
+5. **Add AI task** đọc chữ (OCR) từ ảnh: model **PaddleOCR-VL-1.5** (nhanh, ~1 giây), bật «Support attachments», bỏ «Generate images». Gọi `ai_task.generate_data` với `instructions: "OCR:"` và ảnh đính kèm.
+6. Đo thật trên Model Hub ngày 19/12/2026:
+   | Loại | Mô hình | Kết quả |
+   |---|---|---|
+   | Multimodal | Qwen3-VL-32B-Instruct-FP8 | Tả đúng ảnh, đọc đúng biển số, ~6 giây |
+   | Multimodal | Qwen3-VL-8B-Instruct-FP8 | Quá 120 giây không trả lời — không nên dùng |
+   | OCR | PaddleOCR-VL-1.5 (qua chat) | Đọc đúng `29A-000.03`, 0,7 giây |
+   | OCR | surya-ocr-2 (`/ocr`) | Lỗi phía Viettel («OCR is not supported…») |
+   | Embedding | vai/VT-Embed-1B-v2, Qwen3-Embedding-4B | Chạy tốt, 0,4 giây |
+   | Rerank | Qwen/Qwen3-Reranker-4B | Chạy tốt, xếp hạng đúng |
+   | Rerank | BAAI/bge-reranker-v2-m3 | Lỗi phía Viettel (HTTP 500) |
+
+   Embedding và Rerank không có chỗ dùng trực tiếp trong Home Assistant; chúng dành cho ứng dụng tra cứu tài liệu riêng.
+

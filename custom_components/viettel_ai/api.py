@@ -736,6 +736,12 @@ class ViettelAIClient:
 
         if status >= 400:
             code, message = _extract_error_fields(payload)
+            if status == 500:
+                # Đo thật 19/12: ảnh chỉ có biển (không thấy xe) hoặc không có biển ⇒ Viettel trả 500 chung chung.
+                message = (
+                    "Không nhận ra xe/biển số trong ảnh — ảnh cần thấy rõ cả xe và biển số "
+                    f"({message or 'Internal Server Error'})"
+                )
             raise _build_classified_error(
                 service_label="Viettel AI ANPR",
                 http_status=status,
@@ -917,13 +923,12 @@ class ModelHubClient:
             "model": MODEL_HUB_TTS_MODEL,
             "input": text,
             "response_format": audio_format,
+            # Đo thật 19/12: thiếu «voice» thì Model Hub trả HTTP 500 «Request is missing required parameters» ⇒ luôn gửi.
+            "voice": voice.strip() if isinstance(voice, str) and voice.strip() else DEFAULT_VOICE,
         }
         payload = dict(base_payload)
         sent_extra = False
         if not self._strip_extra_tts_params:
-            if isinstance(voice, str) and voice.strip() and voice.strip() != DEFAULT_VOICE:
-                payload["voice"] = voice.strip()
-                sent_extra = True
             if (
                 not isinstance(speed, bool)
                 and isinstance(speed, (int, float))
