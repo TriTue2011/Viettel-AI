@@ -3,15 +3,35 @@
     "step": {
       "user": {
         "title": "Thiết lập Viettel AI",
-        "description": "Nhập ít nhất một khoá xác thực: token gói Trải nghiệm (https://viettelai.vn/dashboard/token) và/hoặc API key Model Hub (https://viettelai.vn/model-as-a-service/v1). Có thể nhập cả hai để tự động chuyển nguồn khi gặp sự cố.",
+        "description": "Chọn loại khoá xác thực bạn muốn thêm trước. Bạn có thể cấu hình nhiều token gói Trải nghiệm (https://viettelai.vn/dashboard/token) và nhiều API key Model Hub (https://viettelai.vn/model-as-a-service/v1) để tự động chuyển dự phòng khi gặp lỗi.\n\nDanh sách khoá hiện tại:\n{keys_summary}",
         "data": {
-          "token": "Token gói Trải nghiệm",
-          "model_hub_api_key": "API key Model Hub",
+          "key_type": "Loại khoá"
+        },
+        "data_description": {
+          "key_type": "Chọn thêm token gói Trải nghiệm (hỗ trợ TTS, STT, ANPR) hoặc API key Model Hub (chuẩn OpenAI cho TTS/STT)."
+        }
+      },
+      "add_key": {
+        "title": "Thêm khoá Viettel AI",
+        "description": "Nhập {key_type_name} và nhãn tuỳ chọn để dễ nhận biết. Khoá sẽ được kiểm tra bằng một yêu cầu TTS ngắn và chỉ lưu trong Home Assistant.\n\nDanh sách khoá hiện tại:\n{keys_summary}",
+        "data": {
+          "key": "Token / API key",
+          "label": "Nhãn (tuỳ chọn)"
+        },
+        "data_description": {
+          "key": "Dán token hoặc API key Viettel AI của bạn. Ký tự được ẩn khi nhập và không bao giờ ghi ra log hay thuộc tính cảm biến.",
+          "label": "Tên gợi nhớ để phân biệt khoá này (ví dụ: \"acc vợ\", \"acc 2\")."
+        }
+      },
+      "more": {
+        "title": "Thêm khoá khác?",
+        "description": "Danh sách khoá hiện tại:\n{keys_summary}\n\nChọn tiếp tục thêm khoá khác hoặc hoàn tất thiết lập với chế độ chọn nguồn mong muốn.",
+        "data": {
+          "add_another": "Thêm khoá khác",
           "source_mode": "Chế độ chọn nguồn"
         },
         "data_description": {
-          "token": "Token Viettel AI gói Trải nghiệm lấy từ https://viettelai.vn/dashboard/token. Mã được kiểm tra bằng một yêu cầu TTS ngắn và chỉ lưu trong Home Assistant.",
-          "model_hub_api_key": "API key Viettel AI Model Hub (chuẩn OpenAI vai-tts/vai-stt). Mã được kiểm tra bằng một yêu cầu TTS ngắn và chỉ lưu trong Home Assistant.",
+          "add_another": "Bật tuỳ chọn này để quay lại và thêm một token Trải nghiệm hoặc API key Model Hub khác.",
           "source_mode": "Chọn 'trai_nghiem_truoc' (ưu tiên gói Trải nghiệm, tự chuyển sang Model Hub khi lỗi), 'trai_nghiem' (chỉ gói Trải nghiệm) hoặc 'model_hub' (chỉ Model Hub)."
         }
       }
@@ -20,8 +40,10 @@
       "invalid_auth": "Token hoặc API key không hợp lệ hoặc không có quyền truy cập. Vui lòng kiểm tra lại.",
       "quota_exceeded": "Token hoặc API key đã hết hạn mức, bị giới hạn lượt gọi hoặc đã hết hạn.",
       "cannot_connect": "Không thể kết nối đến dịch vụ Viettel AI. Vui lòng kiểm tra kết nối mạng và thử lại.",
-      "no_api_key": "Vui lòng nhập ít nhất token gói Trải nghiệm hoặc API key Model Hub.",
-      "source_not_configured": "Chế độ nguồn đã chọn yêu cầu khoá tương ứng nhưng chưa được nhập.",
+      "empty_key": "Vui lòng nhập token hoặc API key không để trống.",
+      "duplicate_key": "Token hoặc API key này đã tồn tại trong danh sách.",
+      "no_api_key": "Vui lòng thêm ít nhất một token gói Trải nghiệm hoặc API key Model Hub.",
+      "source_not_configured": "Chế độ nguồn đã chọn yêu cầu ít nhất một khoá thuộc nhóm tương ứng.",
       "unknown": "Đã xảy ra lỗi không xác định. Vui lòng thử lại sau."
     },
     "abort": {
@@ -32,10 +54,77 @@
     "step": {
       "init": {
         "title": "Tuỳ chọn Viettel AI",
-        "description": "Cập nhật khoá API, chế độ chọn nguồn và các thiết lập mặc định cho chuyển văn bản thành giọng nói (TTS). Chỉ các khoá mới thêm hoặc thay đổi mới được kiểm tra lại.",
+        "description": "Quản lý danh sách khoá API Viettel AI, thứ tự ưu tiên và các thiết lập TTS mặc định.\n\nDanh sách khoá hiện tại:\n{keys_summary}",
+        "menu_options": {
+          "add_key": "Thêm khoá",
+          "edit_key": "Sửa nhãn / bật-tắt khoá",
+          "reorder_keys": "Đổi thứ tự khoá",
+          "remove_key": "Xoá khoá",
+          "settings": "Cài đặt nguồn & TTS"
+        }
+      },
+      "add_key": {
+        "title": "Thêm khoá Viettel AI",
+        "description": "Thêm token gói Trải nghiệm hoặc API key Model Hub mới. Khoá mới sẽ được kiểm tra bằng một yêu cầu TTS ngắn trước khi lưu.",
         "data": {
-          "token": "Token gói Trải nghiệm",
-          "model_hub_api_key": "API key Model Hub",
+          "key_type": "Loại khoá",
+          "key": "Token / API key",
+          "label": "Nhãn (tuỳ chọn)"
+        },
+        "data_description": {
+          "key_type": "Chọn loại khoá muốn thêm: gói Trải nghiệm hoặc Model Hub.",
+          "key": "Dán token hoặc API key Viettel AI của bạn. Ký tự được ẩn khi nhập và không bao giờ ghi ra log hay thuộc tính cảm biến.",
+          "label": "Tên gợi nhớ để phân biệt khoá này (ví dụ: \"acc vợ\", \"acc 2\")."
+        }
+      },
+      "edit_key": {
+        "title": "Chọn khoá cần sửa",
+        "description": "Chọn khoá API mà bạn muốn đổi nhãn hoặc bật/tắt.",
+        "data": {
+          "id": "Khoá API"
+        },
+        "data_description": {
+          "id": "Chọn một trong các khoá đã cấu hình (hiển thị ở dạng đã che)."
+        }
+      },
+      "edit_key_detail": {
+        "title": "Chỉnh sửa thông tin khoá",
+        "description": "Cập nhật nhãn hoặc trạng thái bật/tắt cho {key_type_name} ({masked_key}).",
+        "data": {
+          "label": "Nhãn (tuỳ chọn)",
+          "enabled": "Bật sử dụng"
+        },
+        "data_description": {
+          "label": "Tên gợi nhớ hiển thị trong menu, nhật ký và thuộc tính cảm biến.",
+          "enabled": "Tắt để tạm bỏ qua khoá này mà không cần xoá khỏi cấu hình."
+        }
+      },
+      "reorder_keys": {
+        "title": "Đổi thứ tự khoá",
+        "description": "Thay đổi thứ tự ưu tiên của các khoá trong cùng nhóm. Các khoá đang bật sẽ được thử lần lượt từ trên xuống dưới.",
+        "data": {
+          "id": "Khoá API",
+          "direction": "Hướng di chuyển"
+        },
+        "data_description": {
+          "id": "Chọn khoá bạn muốn di chuyển trong nhóm.",
+          "direction": "Chọn di chuyển khoá lên, xuống, lên đầu hoặc xuống cuối nhóm."
+        }
+      },
+      "remove_key": {
+        "title": "Xoá khoá",
+        "description": "Xoá vĩnh viễn một khoá API đã cấu hình. Cần giữ lại ít nhất một khoá.",
+        "data": {
+          "id": "Khoá API"
+        },
+        "data_description": {
+          "id": "Chọn khoá cần xoá khỏi cấu hình."
+        }
+      },
+      "settings": {
+        "title": "Cài đặt nguồn & TTS",
+        "description": "Cập nhật chế độ chọn nguồn và các thiết lập mặc định cho chuyển văn bản thành giọng nói (TTS).",
+        "data": {
           "source_mode": "Chế độ chọn nguồn",
           "voice": "Giọng đọc mặc định",
           "speed": "Tốc độ đọc",
@@ -43,8 +132,6 @@
           "without_filter": "Tắt bộ lọc âm thanh (without_filter)"
         },
         "data_description": {
-          "token": "Token Viettel AI gói Trải nghiệm lấy từ https://viettelai.vn/dashboard/token. Để trống để xoá nếu đã cấu hình API key Model Hub.",
-          "model_hub_api_key": "API key Viettel AI Model Hub (chuẩn OpenAI vai-tts/vai-stt). Để trống để xoá nếu đã cấu hình token gói Trải nghiệm.",
           "source_mode": "Chọn 'trai_nghiem_truoc' (ưu tiên gói Trải nghiệm, tự chuyển sang Model Hub khi lỗi), 'trai_nghiem' (chỉ gói Trải nghiệm) hoặc 'model_hub' (chỉ Model Hub).",
           "voice": "Giọng tiếng Việt mặc định khi không chỉ định tuỳ chọn voice trong lệnh gọi TTS.",
           "speed": "Hệ số tốc độ đọc trong khoảng từ 0.8 (chậm hơn) đến 1.2 (nhanh hơn).",
@@ -57,8 +144,11 @@
       "invalid_auth": "Token hoặc API key không hợp lệ hoặc không có quyền truy cập. Vui lòng kiểm tra lại.",
       "quota_exceeded": "Token hoặc API key đã hết hạn mức, bị giới hạn lượt gọi hoặc đã hết hạn.",
       "cannot_connect": "Không thể kết nối đến dịch vụ Viettel AI. Vui lòng kiểm tra kết nối mạng và thử lại.",
-      "no_api_key": "Vui lòng giữ lại ít nhất token gói Trải nghiệm hoặc API key Model Hub.",
-      "source_not_configured": "Chế độ nguồn đã chọn yêu cầu khoá tương ứng nhưng chưa được nhập.",
+      "empty_key": "Vui lòng nhập token hoặc API key không để trống.",
+      "duplicate_key": "Token hoặc API key này đã tồn tại trong danh sách.",
+      "not_enough_keys": "Nhóm đã chọn cần có ít nhất hai khoá để đổi thứ tự.",
+      "no_api_key": "Vui lòng giữ lại ít nhất một token gói Trải nghiệm hoặc API key Model Hub.",
+      "source_not_configured": "Chế độ nguồn đã chọn yêu cầu ít nhất một khoá thuộc nhóm tương ứng.",
       "unknown": "Đã xảy ra lỗi không xác định. Vui lòng thử lại sau."
     }
   }

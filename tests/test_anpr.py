@@ -37,9 +37,16 @@ from custom_components.viettel_ai.const import (  # noqa: E402
     ATTR_CAMERA_ENTITY_ID,
     ATTR_ENTRY_ID,
     ATTR_IMAGE_PATH,
+    CONF_KEY_ENABLED,
+    CONF_KEY_ID,
+    CONF_KEY_LABEL,
+    CONF_KEY_VALUE,
     CONF_MODEL_HUB_API_KEY,
+    CONF_MODEL_HUB_KEYS,
     CONF_SOURCE_MODE,
     CONF_TOKEN,
+    CONF_TRAI_NGHIEM_KEYS,
+    CONFIG_ENTRY_VERSION,
     DEFAULT_FORMAT,
     DEFAULT_SPEED,
     DEFAULT_VOICE,
@@ -49,7 +56,12 @@ from custom_components.viettel_ai.const import (  # noqa: E402
     SERVICE_DETECT_PLATE,
     SOURCE_MODEL_HUB,
     SOURCE_TRAI_NGHIEM,
+    SOURCE_TRAI_NGHIEM_TRUOC,
 )
+
+ANPR_TOKEN_1 = "ANPR_SECRET_ACC_1_AAAA"
+ANPR_TOKEN_2 = "ANPR_SECRET_ACC_2_BBBB"
+ANPR_HUB_KEY_1 = "ANPR_SECRET_HUB_1_CCCC"
 
 FAKE_JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00\x48\xff\xd9"
 FAKE_PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake"
@@ -99,6 +111,56 @@ def _make_model_hub_entry(entry_id: str = "entry-mh-001") -> FakeConfigEntry:
             "without_filter": DEFAULT_WITHOUT_FILTER,
         },
     )
+
+
+def _make_v2_multi_key_entry(
+    entry_id: str = "entry-anpr-v2-001",
+    *,
+    token_1: str = ANPR_TOKEN_1,
+    token_2: str = ANPR_TOKEN_2,
+    hub_key: str = ANPR_HUB_KEY_1,
+) -> FakeConfigEntry:
+    return FakeConfigEntry(
+        entry_id=entry_id,
+        version=CONFIG_ENTRY_VERSION,
+        data={
+            CONF_TRAI_NGHIEM_KEYS: [
+                {
+                    CONF_KEY_ID: "acc_1_id",
+                    CONF_KEY_VALUE: token_1,
+                    CONF_KEY_LABEL: "acc 1",
+                    CONF_KEY_ENABLED: True,
+                },
+                {
+                    CONF_KEY_ID: "acc_2_id",
+                    CONF_KEY_VALUE: token_2,
+                    CONF_KEY_LABEL: "acc 2",
+                    CONF_KEY_ENABLED: True,
+                },
+            ],
+            CONF_MODEL_HUB_KEYS: [
+                {
+                    CONF_KEY_ID: "hub_1_id",
+                    CONF_KEY_VALUE: hub_key,
+                    CONF_KEY_LABEL: "hub 1",
+                    CONF_KEY_ENABLED: True,
+                },
+            ],
+        },
+        options={
+            CONF_SOURCE_MODE: SOURCE_TRAI_NGHIEM_TRUOC,
+            "voice": DEFAULT_VOICE,
+            "speed": DEFAULT_SPEED,
+            "format": DEFAULT_FORMAT,
+            "without_filter": DEFAULT_WITHOUT_FILTER,
+        },
+    )
+
+
+def _assert_no_secrets(text: str, *secrets: str) -> None:
+    for secret in secrets:
+        assert secret not in text
+        assert f"Bearer {secret}" not in text
 
 
 @pytest.mark.asyncio
@@ -566,3 +628,164 @@ async def test_service_requires_trai_nghiem_token_not_only_model_hub(
     assert "Trải nghiệm" in str(exc_info.value)
     assert VALID_MODEL_HUB_KEY not in str(exc_info.value)
     assert fake_viettel_server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["401", "429", "network"])
+async def test_service_anpr_v2_multi_token_failover_same_call(
+    monkeypatch, fake_viettel_server, client_session, caplog, failure_kind
+):
+    caplog.set_level(logging.DEBUG)
+    leaked_fragment = (
+        f"t1={ANPR_TOKEN_1} Bearer {ANPR_TOKEN_1} "
+        f"t2={ANPR_TOKEN_2} Bearer {ANPR_TOKEN_2} "
+        f"hub={ANPR_HUB_KEY_1} Bearer {ANPR_HUB_KEY_1}"
+    )
+
+    async def _anpr_handler(request, parts):
+        token = parts.get("token", {}).get("data", b"").decode("utf-8")
+        if token == ANPR_TOKEN_1 and failure_kind in ("401", "429"):
+            status = int(failure_kind)
+            return web.json_response(
+                {"code": status, "vi_message": f"Lỗi token 1: {leaked_fragment}"},
+                status=status,
+            )
+        if token == ANPR_TOKEN_2:
+            return web.json_response(fake_viettel_server.anpr_response_payload, status=200)
+        return web.json_response({"code": 401, "vi_message": "Unexpected token"}, status=401)
+
+    fake_viettel_server.anpr_handler = _anpr_handler
+
+    entry = _make_v2_multi_key_entry()
+    hass = FakeHass([entry])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+    fake_viettel_server.requests.clear()
+
+    if failure_kind == "network":
+        real_post = client_session.post
+        network_state = {"failed": False}
+
+        def _post_with_first_anpr_error(url, *args, **kwargs):
+            if "/plate/detect_plate" in str(url) and not network_state["failed"]:
+                network_state["failed"] = True
+                raise aiohttp.ClientConnectionError(f"Connection reset {leaked_fragment}")
+            return real_post(url, *args, **kwargs)
+
+        monkeypatch.setattr(client_session, "post", _post_with_first_anpr_error)
+
+    monkeypatch.setattr(
+        ha_camera,
+        "async_get_image",
+        AsyncMock(
+            return_value=ha_camera.Image(
+                content_type="image/jpeg", content=FAKE_JPEG_BYTES
+            )
+        ),
+    )
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        SERVICE_DETECT_PLATE,
+        {ATTR_CAMERA_ENTITY_ID: "camera.cong_chinh"},
+        blocking=True,
+        return_response=True,
+    )
+
+    assert response == {
+        "bien_so": "30A-123.45",
+        "do_tin_cay": 0.98,
+        "mo_ta": "Biển trắng ô tô",
+    }
+
+    # Model Hub must never be called for ANPR.
+    mh_requests = [
+        r for r in fake_viettel_server.requests if r["path"].startswith("/model-as-a-service")
+    ]
+    assert mh_requests == []
+
+    anpr_requests = [
+        r for r in fake_viettel_server.requests if r["path"] == "/plate/detect_plate"
+    ]
+    if failure_kind == "network":
+        assert len(anpr_requests) == 1
+        assert anpr_requests[0]["multipart"]["token"]["data"].decode("utf-8") == ANPR_TOKEN_2
+    else:
+        assert len(anpr_requests) == 2
+        assert anpr_requests[0]["multipart"]["token"]["data"].decode("utf-8") == ANPR_TOKEN_1
+        assert anpr_requests[1]["multipart"]["token"]["data"].decode("utf-8") == ANPR_TOKEN_2
+
+    assert len(hass.bus.events) == 1
+    event_type, event_data = hass.bus.events[0]
+    assert event_type == EVENT_PLATE_DETECTED
+    assert event_data["bien_so"] == "30A-123.45"
+    assert event_data["camera_entity_id"] == "camera.cong_chinh"
+
+    all_secrets = (ANPR_TOKEN_1, ANPR_TOKEN_2, ANPR_HUB_KEY_1)
+    _assert_no_secrets(repr(response), *all_secrets)
+    _assert_no_secrets(repr(event_data), *all_secrets)
+    _assert_no_secrets(caplog.text, *all_secrets)
+
+
+@pytest.mark.asyncio
+async def test_service_anpr_v2_all_trial_tokens_fail_raises_summary_no_leak(
+    monkeypatch, fake_viettel_server, client_session, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    leaked_fragment = (
+        f"t1={ANPR_TOKEN_1} Bearer {ANPR_TOKEN_1} "
+        f"t2={ANPR_TOKEN_2} Bearer {ANPR_TOKEN_2} "
+        f"hub={ANPR_HUB_KEY_1} Bearer {ANPR_HUB_KEY_1}"
+    )
+
+    async def _anpr_all_fail(request, parts):
+        token = parts.get("token", {}).get("data", b"").decode("utf-8")
+        status = 401 if token == ANPR_TOKEN_1 else 429
+        return web.json_response(
+            {"code": status, "vi_message": f"Lỗi ANPR {status}: {leaked_fragment}"},
+            status=status,
+        )
+
+    fake_viettel_server.anpr_handler = _anpr_all_fail
+
+    entry = _make_v2_multi_key_entry()
+    hass = FakeHass([entry])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+    fake_viettel_server.requests.clear()
+
+    monkeypatch.setattr(
+        ha_camera,
+        "async_get_image",
+        AsyncMock(
+            return_value=ha_camera.Image(
+                content_type="image/jpeg", content=FAKE_JPEG_BYTES
+            )
+        ),
+    )
+
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DETECT_PLATE,
+            {ATTR_CAMERA_ENTITY_ID: "camera.cong_phu"},
+            blocking=True,
+            return_response=True,
+        )
+
+    err_text = str(exc_info.value)
+    assert "Mọi khoá đều lỗi" in err_text
+    assert "acc 1" in err_text
+    assert "acc 2" in err_text
+
+    # Model Hub must never be called and no plate event should fire.
+    mh_requests = [
+        r for r in fake_viettel_server.requests if r["path"].startswith("/model-as-a-service")
+    ]
+    assert mh_requests == []
+    assert hass.bus.events == []
+
+    all_secrets = (ANPR_TOKEN_1, ANPR_TOKEN_2, ANPR_HUB_KEY_1)
+    _assert_no_secrets(err_text, *all_secrets)
+    _assert_no_secrets(caplog.text, *all_secrets)
+    assert "Bearer ***" in err_text

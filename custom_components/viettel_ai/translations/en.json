@@ -3,15 +3,35 @@
     "step": {
       "user": {
         "title": "Set up Viettel AI",
-        "description": "Enter at least one credential: your Trial package token (https://viettelai.vn/dashboard/token) and/or your Model Hub API key (https://viettelai.vn/model-as-a-service/v1). Both can be configured for automatic failover.",
+        "description": "Choose the type of API key to add first. You can configure multiple Trial package tokens (https://viettelai.vn/dashboard/token) and Model Hub API keys (https://viettelai.vn/model-as-a-service/v1) for automatic failover.\n\nCurrent keys:\n{keys_summary}",
         "data": {
-          "token": "Trial package token",
-          "model_hub_api_key": "Model Hub API key",
+          "key_type": "Key type"
+        },
+        "data_description": {
+          "key_type": "Select whether to add a Trial package token (TTS, STT, ANPR) or a Model Hub API key (OpenAI-compatible TTS/STT)."
+        }
+      },
+      "add_key": {
+        "title": "Add Viettel AI key",
+        "description": "Enter your {key_type_name} and an optional label to identify it. The key will be verified with a short TTS request and stored only in Home Assistant.\n\nCurrent keys:\n{keys_summary}",
+        "data": {
+          "key": "API key / token",
+          "label": "Label (optional)"
+        },
+        "data_description": {
+          "key": "Paste your Viettel AI token or API key. It is masked on input and never written to logs or sensor attributes.",
+          "label": "Friendly name to recognize this key (e.g., \"Main account\", \"Backup 2\")."
+        }
+      },
+      "more": {
+        "title": "Add another key?",
+        "description": "Current keys:\n{keys_summary}\n\nChoose whether to add another key or finish setup and select your source mode.",
+        "data": {
+          "add_another": "Add another key",
           "source_mode": "Source mode"
         },
         "data_description": {
-          "token": "Your Viettel AI Trial token from https://viettelai.vn/dashboard/token. Verified with a short TTS request and stored only in Home Assistant.",
-          "model_hub_api_key": "Your Viettel AI Model Hub API key (OpenAI-compatible vai-tts/vai-stt). Verified with a short TTS request and stored only in Home Assistant.",
+          "add_another": "Enable to return and add another Trial token or Model Hub API key.",
           "source_mode": "Choose 'trai_nghiem_truoc' (Trial first with automatic failover to Model Hub), 'trai_nghiem' (Trial only), or 'model_hub' (Model Hub only)."
         }
       }
@@ -20,8 +40,10 @@
       "invalid_auth": "Invalid or unauthorized API token/key. Please check your credentials and try again.",
       "quota_exceeded": "The API token/key has run out of quota, is rate-limited, or has expired.",
       "cannot_connect": "Unable to connect to the Viettel AI service. Please check your internet connection and try again.",
-      "no_api_key": "Please enter at least a Trial package token or a Model Hub API key.",
-      "source_not_configured": "The selected source mode requires a corresponding token or API key.",
+      "empty_key": "Please enter a non-empty API token or key.",
+      "duplicate_key": "This API token or key has already been added.",
+      "no_api_key": "Please add at least one Trial package token or Model Hub API key.",
+      "source_not_configured": "The selected source mode requires at least one key in the corresponding group.",
       "unknown": "An unexpected error occurred. Please try again later."
     },
     "abort": {
@@ -32,10 +54,77 @@
     "step": {
       "init": {
         "title": "Viettel AI options",
-        "description": "Update API credentials, source selection mode, and default text-to-speech settings. Only newly added or changed keys are re-verified.",
+        "description": "Manage your Viettel AI API keys, their order, and default TTS settings.\n\nCurrent keys:\n{keys_summary}",
+        "menu_options": {
+          "add_key": "Add key",
+          "edit_key": "Edit label / enable or disable key",
+          "reorder_keys": "Reorder keys",
+          "remove_key": "Remove key",
+          "settings": "Source & TTS settings"
+        }
+      },
+      "add_key": {
+        "title": "Add Viettel AI key",
+        "description": "Add a new Trial package token or Model Hub API key. The new key is verified with a short TTS request before saving.",
         "data": {
-          "token": "Trial package token",
-          "model_hub_api_key": "Model Hub API key",
+          "key_type": "Key type",
+          "key": "API key / token",
+          "label": "Label (optional)"
+        },
+        "data_description": {
+          "key_type": "Select whether to add a Trial package token or a Model Hub API key.",
+          "key": "Paste your Viettel AI token or API key. It is masked on input and never written to logs or sensor attributes.",
+          "label": "Friendly name to recognize this key (e.g., \"Main account\", \"Backup 2\")."
+        }
+      },
+      "edit_key": {
+        "title": "Select key to edit",
+        "description": "Choose the API key whose label or enabled state you want to update.",
+        "data": {
+          "id": "API key"
+        },
+        "data_description": {
+          "id": "Select one of the configured keys (displayed in masked form)."
+        }
+      },
+      "edit_key_detail": {
+        "title": "Edit key details",
+        "description": "Update the label or enable/disable this {key_type_name} ({masked_key}).",
+        "data": {
+          "label": "Label (optional)",
+          "enabled": "Enabled"
+        },
+        "data_description": {
+          "label": "Friendly name used in menus, logs, and sensor attributes.",
+          "enabled": "Disable to temporarily skip this key without removing it."
+        }
+      },
+      "reorder_keys": {
+        "title": "Reorder keys",
+        "description": "Change the priority order of keys within their group. Enabled keys are tried from top to bottom.",
+        "data": {
+          "id": "API key",
+          "direction": "Move direction"
+        },
+        "data_description": {
+          "id": "Select the key you want to move within its group.",
+          "direction": "Choose whether to move the key up, down, to the top, or to the bottom of its group."
+        }
+      },
+      "remove_key": {
+        "title": "Remove key",
+        "description": "Permanently delete a configured API key. At least one key must remain.",
+        "data": {
+          "id": "API key"
+        },
+        "data_description": {
+          "id": "Select the key to remove from your configuration."
+        }
+      },
+      "settings": {
+        "title": "Source & TTS settings",
+        "description": "Update the source selection mode and default text-to-speech parameters.",
+        "data": {
           "source_mode": "Source mode",
           "voice": "Default voice",
           "speed": "Speech speed",
@@ -43,8 +132,6 @@
           "without_filter": "Disable prosody filter (without_filter)"
         },
         "data_description": {
-          "token": "Your Viettel AI Trial token from https://viettelai.vn/dashboard/token. Leave empty to remove it if a Model Hub API key is configured.",
-          "model_hub_api_key": "Your Viettel AI Model Hub API key (OpenAI-compatible vai-tts/vai-stt). Leave empty to remove it if a Trial token is configured.",
           "source_mode": "Choose 'trai_nghiem_truoc' (Trial first with automatic failover to Model Hub), 'trai_nghiem' (Trial only), or 'model_hub' (Model Hub only).",
           "voice": "Default Vietnamese voice used when no voice option is specified in a TTS call.",
           "speed": "Playback speed multiplier between 0.8 (slower) and 1.2 (faster).",
@@ -57,8 +144,11 @@
       "invalid_auth": "Invalid or unauthorized API token/key. Please check your credentials and try again.",
       "quota_exceeded": "The API token/key has run out of quota, is rate-limited, or has expired.",
       "cannot_connect": "Unable to connect to the Viettel AI service. Please check your internet connection and try again.",
-      "no_api_key": "Please keep at least a Trial package token or a Model Hub API key.",
-      "source_not_configured": "The selected source mode requires a corresponding token or API key.",
+      "empty_key": "Please enter a non-empty API token or key.",
+      "duplicate_key": "This API token or key has already been added.",
+      "not_enough_keys": "At least two keys are needed in the selected group to reorder.",
+      "no_api_key": "Please keep at least one Trial package token or Model Hub API key.",
+      "source_not_configured": "The selected source mode requires at least one key in the corresponding group.",
       "unknown": "An unexpected error occurred. Please try again later."
     }
   }

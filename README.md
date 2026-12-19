@@ -4,15 +4,21 @@ Custom component `viettel_ai` tích hợp dịch vụ **chuyển văn bản thà
 
 - Hỗ trợ mục tiêu **Home Assistant 2026.12.2** (tương thích ngược theo `hacs.json`).
 - Tích hợp đầy đủ với **Assist pipeline** (cả STT và TTS).
-- Hỗ trợ song song hai nguồn API (**Gói Trải nghiệm** và **Model Hub**) với cơ chế tự động chuyển nguồn dự phòng.
+- Hỗ trợ song song hai nhóm khoá riêng biệt (**Token gói Trải nghiệm** và **API key Model Hub**), mỗi nhóm chứa **nhiều khoá** với cơ chế tự động chuyển khoá/nguồn dự phòng chung cho TTS, STT và ANPR.
 - Không yêu cầu thư viện Python bên ngoài (`requirements: []`), sử dụng sẵn `aiohttp` của Home Assistant.
 
-## Hai nguồn API được hỗ trợ
+## Hai nhóm khoá API được hỗ trợ
 
-| Nguồn | Địa chỉ gốc (Base URL) | Xác thực | Dịch vụ hỗ trợ |
-| --- | --- | --- | --- |
-| **Gói Trải nghiệm** (`trai_nghiem`) | `https://viettelai.vn` | Token lấy tại [dashboard/token](https://viettelai.vn/dashboard/token) | TTS (`/tts/speech_synthesis`), STT (`/asr/recognize`), danh sách giọng (`/tts/voices`), ANPR (`/plate/detect_plate`) |
-| **Model Hub** (`model_hub`) | `https://viettelai.vn/model-as-a-service/v1` | Header `Authorization: Bearer <API_KEY>` (chuẩn OpenAI) | TTS (`/audio/speech`, model `vai-tts`), STT (`/audio/transcriptions`, model `vai-stt`) |
+| Nhóm khoá | Khoá cấu hình | Địa chỉ gốc (Base URL) | Nơi lấy khoá | Dịch vụ hỗ trợ |
+| --- | --- | --- | --- | --- |
+| **Token gói Trải nghiệm** (`trai_nghiem`) | `trai_nghiem_keys` | `https://viettelai.vn` | Trang `dashboard/token` ([viettelai.vn/dashboard/token](https://viettelai.vn/dashboard/token)) | TTS (`/tts/speech_synthesis`), STT (`/asr/recognize`), danh sách giọng (`/tts/voices`), ANPR (`/plate/detect_plate`) |
+| **API key Model Hub** (`model_hub`) | `model_hub_keys` | `https://viettelai.vn/model-as-a-service/v1` | Cổng `model-as-a-service` ([viettelai.vn/model-as-a-service/v1](https://viettelai.vn/model-as-a-service/v1)) | TTS (`/audio/speech`, model `vai-tts`), STT (`/audio/transcriptions`, model `vai-stt`) |
+
+Mỗi nhóm là một **danh sách nhiều khoá**. Mỗi khoá gồm:
+
+- **Giá trị khoá** (được che dạng `abcd…wxyz` khi hiển thị lại).
+- **Nhãn tuỳ chọn** để dễ nhận biết (ví dụ: «acc vợ», «acc 2»).
+- **Trạng thái bật/tắt** để có thể tạm bỏ qua một khoá mà không cần xoá khỏi cấu hình.
 
 ## Cài đặt
 
@@ -29,61 +35,90 @@ Custom component `viettel_ai` tích hợp dịch vụ **chuyển văn bản thà
 1. Sao chép thư mục `custom_components/viettel_ai` vào thư mục `<config>/custom_components/viettel_ai` của Home Assistant.
 2. Khởi động lại Home Assistant.
 
-## Thiết lập integration
+## Thiết lập integration (Config flow)
 
 1. Trong Home Assistant, vào **Cài đặt** → **Thiết bị & Dịch vụ** (*Settings* → *Devices & Services*).
 2. Nhấn **Thêm tích hợp** (*Add Integration*) và tìm **Viettel AI**.
-3. Nhập **ít nhất một** trong hai khoá sau (các ô nhập đều được ẩn ký tự để bảo mật):
-   - **Token gói Trải nghiệm** (`token`): lấy tại [https://viettelai.vn/dashboard/token](https://viettelai.vn/dashboard/token).
-   - **API key Model Hub** (`model_hub_api_key`): lấy trên cổng Viettel AI Model Hub.
-4. Chọn **Chế độ chọn nguồn** (`source_mode`) và nhấn **Gửi** (*Submit*).
-5. Khi lưu, integration sẽ tự kiểm tra từng khoá đã nhập bằng một lượt tổng hợp TTS ngắn (`"xin chào"`).
+3. **Bước 1 — Chọn loại khoá:** chọn **Token gói Trải nghiệm** hoặc **API key Model Hub**.
+4. **Bước 2 — Nhập khoá & nhãn:** dán khoá vào ô mật khẩu và nhập nhãn tuỳ chọn (vd «acc vợ», «acc 2»). Khi gửi, integration tự kiểm tra khoá bằng một lượt tổng hợp TTS ngắn (`"xin chào"`). Khoá trùng sẽ bị từ chối.
+5. **Bước 3 — Thêm khoá khác?:** xem lại danh sách khoá hiện tại (dạng che `abcd…wxyz`), bật tuỳ chọn thêm khoá khác nếu muốn nhập tiếp khoá cùng nhóm hoặc khác nhóm; nếu không, chọn **Chế độ chọn nguồn** (`source_mode`) và nhấn **Gửi** (*Submit*) để hoàn tất.
 
-## Chế độ chọn nguồn & tự động chuyển nguồn
+> **Bảo mật khoá:** Khoá chỉ được lưu trong config entry của Home Assistant, luôn hiển thị dạng che (`abcd…wxyz`) và không bao giờ xuất hiện trong log hay thuộc tính cảm biến.
+
+## Chế độ chọn nguồn & cơ chế tự chuyển khoá
 
 Integration cung cấp 3 chế độ chọn nguồn:
 
 | Giá trị | Ý nghĩa |
 | --- | --- |
-| `trai_nghiem_truoc` | **Mặc định khi cấu hình cả hai khoá.** Ưu tiên dùng **Gói Trải nghiệm**; khi gặp sự cố sẽ tự chuyển sang **Model Hub**. Nếu chỉ có một khoá, hệ thống tự chuẩn hoá về nguồn duy nhất đó. |
-| `trai_nghiem` | Chỉ sử dụng **Gói Trải nghiệm** (yêu cầu có `token`). |
-| `model_hub` | Chỉ sử dụng **Model Hub** (yêu cầu có `model_hub_api_key`). |
+| `trai_nghiem_truoc` | **Mặc định khi cấu hình cả hai nhóm.** Ưu tiên lần lượt các khoá đang bật trong **Gói Trải nghiệm**; khi hết khoá khả dụng hoặc đều lỗi sẽ tự chuyển sang lần lượt các khoá đang bật trong **Model Hub**. |
+| `trai_nghiem` | Chỉ sử dụng danh sách khoá thuộc nhóm **Gói Trải nghiệm**. |
+| `model_hub` | Chỉ sử dụng danh sách khoá thuộc nhóm **Model Hub**. |
 
-### Hành vi tự động chuyển nguồn (ở chế độ `trai_nghiem_truoc`)
+### Thứ tự chọn khoá (chung cho TTS, STT và ANPR)
 
-- **Lỗi xác thực/quyền (HTTP 401/403)** hoặc **hết hạn mức/giới hạn/hết hạn (HTTP 402/429 hoặc mã/thông báo hết quota/hết hạn)**: tự động chuyển ngay sang **Model Hub** và cho nguồn **Gói Trải nghiệm** tạm nghỉ trong **1 giờ** (`3600` giây). Với lỗi xác thực/quyền, cả TTS và STT đều tạm nghỉ; với lỗi hết hạn mức, chỉ tác vụ gặp lỗi tạm nghỉ. Sau khi hết 1 giờ, lượt gọi tiếp theo sẽ tự thử lại **Gói Trải nghiệm** và quay về nếu thành công.
-- **Lỗi mạng, hết thời gian chờ (timeout) hoặc lỗi API tạm thời khác**: chỉ chuyển sang **Model Hub** cho lượt gọi hiện tại, **không** đặt thời gian nghỉ cho **Gói Trải nghiệm**.
+- Theo chế độ nguồn (`trai_nghiem_truoc` / `trai_nghiem` / `model_hub`), integration đi **lần lượt các khoá đang bật theo đúng thứ tự người dùng đã sắp xếp** trong từng nhóm.
+- **ANPR** (`viettel_ai.nhan_dang_bien_so`) chỉ dùng các khoá đang bật thuộc nhóm **Gói Trải nghiệm** (vì Model Hub không cung cấp API nhận dạng biển số).
+- Trong cùng một lượt gọi, hệ thống **không thử quá tổng số khoá** khả dụng.
 
-## Tuỳ chọn cấu hình (Options)
+### Thời gian nghỉ khi lỗi (lưu trong bộ nhớ, khởi động lại HA tự xoá)
 
-Nhấn **Cấu hình** (*Configure*) trên thẻ **Viettel AI** để cập nhật khoá API, chế độ chọn nguồn và thiết lập TTS mặc định. Khi lưu, integration **chỉ gọi kiểm tra TTS lại với các khoá mới thêm hoặc thay đổi** (khoá giữ nguyên không bị gọi lại).
+| Loại lỗi | Hành vi xử lý & thời gian nghỉ |
+| --- | --- |
+| Lỗi xác thực / quyền (`401` / `403`) | Cho khoá nghỉ **1 giờ** (`3600` giây) cho **mọi tác vụ**, sau đó thử ngay khoá kế tiếp. |
+| Lỗi `402` / hết hạn mức | Cho khoá nghỉ **1 giờ** (`3600` giây). Nếu hết hạn tài khoản/token thì nghỉ cho **mọi tác vụ**. |
+| Lỗi giới hạn tốc độ (`429`) | Nghỉ theo giá trị header `Retry-After` (nếu có); nếu không có thì nghỉ **60 giây**. |
+| Lỗi mạng / timeout / `500` | Thử ngay khoá kế tiếp trong lượt gọi đó, **không cho nghỉ lâu** (tối đa `60` giây). |
+| Hết khoá khả dụng trong nhóm hiện tại | Ở chế độ `trai_nghiem_truoc`, tự chuyển sang nhóm kế tiếp. |
+| Hết sạch mọi khoá | Trả lỗi rõ ràng dạng `Mọi khoá đều lỗi: ...` kèm nhãn và lý do từng khoá (**không chứa giá trị khoá**). |
+
+## Quản lý trong Tuỳ chọn (Options)
+
+Nhấn **Cấu hình** (*Configure*) trên thẻ **Viettel AI** để mở menu quản lý:
+
+| Mục menu | Chức năng |
+| --- | --- |
+| **Thêm khoá** (`add_key`) | Chọn loại khoá, nhập khoá mới và nhãn tuỳ chọn. Chỉ khoá mới thêm được kiểm tra bằng một lượt TTS ngắn trước khi lưu; khoá trùng bị từ chối. |
+| **Sửa nhãn / bật-tắt khoá** (`edit_key`) | Chọn khoá (hiển thị dạng che `abcd…wxyz`) để đổi nhãn gợi nhớ hoặc bật/tắt tạm thời mà không cần xoá. |
+| **Đổi thứ tự khoá** (`reorder_keys`) | Chọn khoá và hướng di chuyển (**lên / xuống / lên đầu / xuống cuối**) trong cùng nhóm. Các khoá đang bật sẽ được thử từ trên xuống dưới. |
+| **Xoá khoá** (`remove_key`) | Xoá vĩnh viễn một khoá khỏi cấu hình (phải giữ lại ít nhất một khoá). |
+| **Cài đặt nguồn & TTS** (`settings`) | Cập nhật chế độ chọn nguồn và các thiết lập TTS mặc định bên dưới. |
+
+### Cài đặt nguồn & TTS mặc định (`settings`)
 
 | Tuỳ chọn | Khoá | Mặc định | Mô tả |
 | --- | --- | --- | --- |
-| Token gói Trải nghiệm | `token` | *(hiện tại)* | Để trống để xoá nếu vẫn còn API key Model Hub. |
-| API key Model Hub | `model_hub_api_key` | *(hiện tại)* | Để trống để xoá nếu vẫn còn token gói Trải nghiệm. |
 | Chế độ chọn nguồn | `source_mode` | `trai_nghiem_truoc` | `trai_nghiem_truoc`, `trai_nghiem`, hoặc `model_hub`. |
 | Giọng đọc mặc định | `voice` | `hn-quynhanh` | Mã giọng tiếng Việt sử dụng khi lệnh gọi TTS không truyền `voice`. |
 | Tốc độ đọc | `speed` | `1.0` | Hệ số tốc độ từ `0.8` đến `1.2` (bước `0.1`). |
 | Định dạng âm thanh | `format` | `mp3` | Hỗ trợ `mp3` hoặc `wav`. |
 | Tắt bộ lọc âm thanh | `without_filter` | `false` | Bật nếu muốn bỏ qua bộ lọc hậu xử lý của Viettel AI (chỉ áp dụng cho gói Trải nghiệm). |
 
+## Di trú tự động từ phiên bản cũ (v1 → v2)
+
+Integration sử dụng `VERSION = 2` cho config entry. Khi nâng cấp từ bản cũ (v1 — lưu một `token` và/hoặc một `model_hub_api_key`), Home Assistant sẽ **tự động di trú** sang định dạng danh sách khoá v2 (`trai_nghiem_keys`, `model_hub_keys`) mà bạn không cần xoá hay thiết lập lại từ đầu.
+
 ## Cảm biến theo dõi nguồn API
 
-Integration tạo hai cảm biến để theo dõi nguồn vừa xử lý thành công gần nhất và trạng thái lỗi:
+Integration tạo **3 cảm biến** để theo dõi nguồn và khoá vừa xử lý thành công gần nhất cùng trạng thái lỗi/nghỉ:
 
 - `sensor.viettel_ai_nguon_tts` — nguồn TTS đang sử dụng
 - `sensor.viettel_ai_nguon_stt` — nguồn STT đang sử dụng
+- `sensor.viettel_ai_nguon_bien_so` — nguồn nhận dạng biển số (ANPR) đang sử dụng
 
 Mỗi cảm biến có các thuộc tính (`extra_state_attributes`):
 
 | Thuộc tính | Ý nghĩa |
 | --- | --- |
 | `che_do` | Chế độ nguồn hiện tại (`trai_nghiem_truoc`, `trai_nghiem`, `model_hub`). |
-| `loi_trai_nghiem` | Thông báo lỗi gần nhất từ gói Trải nghiệm (nếu có). |
-| `loi_model_hub` | Thông báo lỗi gần nhất từ Model Hub (nếu có). |
-| `trai_nghiem_dang_nghi` | `true` nếu gói Trải nghiệm đang trong thời gian tạm nghỉ 1 giờ. |
-| `nguon_kha_dung` | Danh sách các nguồn đã được cấu hình khoá. |
+| `khoa_gan_nhat` | Nhãn/mã nhận diện dạng che của khoá vừa xử lý thành công gần nhất. |
+| `so_khoa_dang_nghi` | Số lượng khoá hiện đang trong thời gian tạm nghỉ. |
+| `khoa_dang_nghi` | Danh sách các khoá đang tạm nghỉ (kèm thông tin nhóm/nhãn, không chứa khoá). |
+| `loi_theo_khoa` | Lý do lỗi gần nhất theo từng khoá (đã che bí mật). |
+| `loi_trai_nghiem` | *(tương thích cũ)* Thông báo lỗi gần nhất từ gói Trải nghiệm (nếu có). |
+| `loi_model_hub` | *(tương thích cũ)* Thông báo lỗi gần nhất từ Model Hub (nếu có). |
+| `trai_nghiem_dang_nghi` | *(tương thích cũ)* `true` nếu gói Trải nghiệm đang trong thời gian tạm nghỉ. |
+| `nguon_kha_dung` | *(tương thích cũ)* Danh sách các nguồn đã được cấu hình khoá khả dụng. |
 
 > **Cam kết bảo mật:** Trạng thái và thuộc tính của cảm biến **không bao giờ chứa** token gói Trải nghiệm hay API key Model Hub. Mọi thông báo lỗi đều được che bí mật (`***` / `Bearer ***`) trước khi lưu hoặc ghi log.
 
@@ -114,7 +149,7 @@ data:
 
 ## Dịch vụ nhận dạng biển số xe (`viettel_ai.nhan_dang_bien_so`)
 
-Integration đăng ký dịch vụ `viettel_ai.nhan_dang_bien_so` (có hỗ trợ trả về dữ liệu `supports_response`) sử dụng API ANPR của **Gói Trải nghiệm** (`/plate/detect_plate`).
+Integration đăng ký dịch vụ `viettel_ai.nhan_dang_bien_so` (có hỗ trợ trả về dữ liệu `supports_response`) sử dụng API ANPR của **Gói Trải nghiệm** (`/plate/detect_plate`), tự động đi lần lượt các khoá Trải nghiệm đang bật.
 
 - **Tham số đầu vào** (chỉ truyền một trong hai):
   - `camera_entity_id`: thực thể camera trong Home Assistant để chụp ảnh trực tiếp.
@@ -184,7 +219,7 @@ Khi thiết lập, integration sẽ tự động làm mới danh sách giọng t
 | `hcm-minhquan` | Minh Quân — Nam miền Nam |
 | `hn-thanhphuong` | Thanh Phương — Nữ miền Bắc |
 | `hn-namkhanh` | Nam Khánh — Nam miền Bắc |
-| `hn-leyen` | Lê Yến — Nữ miền Bắc |
+| `hn-leyen` | Lê Yến — Nữ miền Nam |
 | `hn-tienquan` | Tiến Quân — Nam miền Bắc |
 | `hcm-thuyduyen` | Thùy Duyên — Nữ miền Nam |
 
@@ -193,7 +228,7 @@ Khi thiết lập, integration sẽ tự động làm mới danh sách giọng t
 - **Chia câu văn bản dài & nối âm thanh**: Với thông điệp vượt quá `TTS_MAX_CHARS = 500` ký tự, integration tự động chia theo ranh giới câu tự nhiên, gọi API tổng hợp từng đoạn và nối trực tiếp dữ liệu MP3 hoặc WAV trả về.
 - **Thời gian chờ (timeout)**: TTS tối đa **30 giây**, STT tối đa **60 giây**, ANPR tối đa **30 giây**, làm mới danh sách giọng tối đa **10 giây**.
 - **Giới hạn bộ đệm**: luồng âm thanh STT tối đa **25 MiB**; ảnh ANPR tối đa **20 MiB**.
-- **Bảo mật khoá API**: token gói Trải nghiệm và API key Model Hub chỉ được lưu trong config entry của Home Assistant (ô nhập dạng mật khẩu), không ghi ra log, không xuất hiện trong thuộc tính cảm biến và không đính kèm trên URL. Giá trị `unique_id` chỉ là mã băm SHA-256 rút gọn 16 ký tự hex.
+- **Bảo mật khoá API**: token gói Trải nghiệm và API key Model Hub chỉ được lưu trong config entry của Home Assistant (ô nhập dạng mật khẩu), chỉ hiển thị dạng che (`abcd…wxyz`), không ghi ra log, không xuất hiện trong thuộc tính cảm biến và không đính kèm trên URL. Giá trị `unique_id` chỉ là mã băm SHA-256 rút gọn 16 ký tự hex.
 - **Giới hạn đường dẫn ảnh ANPR**: tham số `duong_dan_anh` chỉ đọc tệp thuộc các thư mục được khai báo trong `allowlist_external_dirs` của Home Assistant.
 
 ## Chạy kiểm thử

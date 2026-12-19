@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import math
@@ -32,6 +34,7 @@ from .const import (
     MODEL_HUB_STT_MODEL,
     MODEL_HUB_TTS_ENDPOINT,
     MODEL_HUB_TTS_MODEL,
+    SOURCE_COOLDOWN_SECONDS,
     STT_ENDPOINT,
     STT_TIMEOUT_SECONDS,
     TTS_ENDPOINT,
@@ -111,6 +114,19 @@ _BEARER_RE = re.compile(r"(?i)Bearer\s+\S+")
 class ViettelAIError(Exception):
     """Base exception for Viettel AI API errors."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        http_status: int | None = None,
+        retry_after: float | None = None,
+        is_rate_limit: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.retry_after = retry_after
+        self.is_rate_limit = is_rate_limit
+
 
 class ViettelAIAuthError(ViettelAIError):
     """Authentication or authorization error from Viettel AI."""
@@ -126,6 +142,33 @@ class ViettelAIAPIError(ViettelAIError):
 
 class ViettelAIQuotaError(ViettelAIAPIError):
     """Quota exhausted, rate-limited, or expired account error from Viettel AI."""
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into positive seconds."""
+    if not isinstance(header_value, str):
+        return None
+    cleaned = header_value.strip()
+    if not cleaned:
+        return None
+    try:
+        seconds = float(cleaned)
+    except ValueError:
+        try:
+            retry_dt = parsedate_to_datetime(cleaned)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if retry_dt is None:
+            return None
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+        delta = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+        if not math.isfinite(delta) or delta <= 0:
+            return None
+        return min(float(delta), SOURCE_COOLDOWN_SECONDS)
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return min(seconds, SOURCE_COOLDOWN_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -349,11 +392,26 @@ def _build_classified_error(
     secret: str,
     error_type: str | None = None,
     auth_prefix: str = "Token Viettel AI không hợp lệ hoặc bị từ chối",
+    retry_after: float | None = None,
 ) -> ViettelAIError:
     """Classify an API error into Auth, Quota, or generic API error."""
+    code_str = (
+        str(code).strip().lower()
+        if code is not None and not isinstance(code, bool)
+        else ""
+    )
+    err_type_str = error_type.strip().lower() if isinstance(error_type, str) else ""
+    is_rate_limit = (
+        http_status == 429
+        or code_str in ("429", "rate_limit_exceeded")
+        or err_type_str == "rate_limit_error"
+    )
     if _is_auth_error(http_status, code, error_type):
         return ViettelAIAuthError(
-            _format_api_error(auth_prefix, http_status, code, message, secret)
+            _format_api_error(auth_prefix, http_status, code, message, secret),
+            http_status=http_status,
+            retry_after=retry_after,
+            is_rate_limit=False,
         )
     if _is_quota_or_expiry_error(http_status, code, message, error_type):
         return ViettelAIQuotaError(
@@ -363,10 +421,16 @@ def _build_classified_error(
                 code,
                 message,
                 secret,
-            )
+            ),
+            http_status=http_status,
+            retry_after=retry_after,
+            is_rate_limit=is_rate_limit,
         )
     return ViettelAIAPIError(
-        _format_api_error(f"Lỗi {service_label}", http_status, code, message, secret)
+        _format_api_error(f"Lỗi {service_label}", http_status, code, message, secret),
+        http_status=http_status,
+        retry_after=retry_after,
+        is_rate_limit=False,
     )
 
 
@@ -423,6 +487,7 @@ class ViettelAIClient:
                 status = resp.status
                 content_type = resp.headers.get("Content-Type", "").lower()
                 request_id = resp.headers.get("request_id")
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
             raise ViettelAIConnectionError(
                 _sanitize_message(f"Lỗi kết nối Viettel AI TTS: {err}", self._token)
@@ -437,6 +502,7 @@ class ViettelAIClient:
                 code=code,
                 message=message,
                 secret=self._token,
+                retry_after=retry_after,
             )
 
         looks_like_json = "application/json" in content_type or raw.lstrip().startswith(
@@ -452,9 +518,14 @@ class ViettelAIClient:
                     code=code,
                     message=message,
                     secret=self._token,
+                    retry_after=retry_after,
                 )
             if status >= 400:
-                raise ViettelAIAPIError(f"Lỗi Viettel AI TTS (HTTP {status})")
+                raise ViettelAIAPIError(
+                    f"Lỗi Viettel AI TTS (HTTP {status})",
+                    http_status=status,
+                    retry_after=retry_after,
+                )
             if "application/json" in content_type:
                 raise ViettelAIAPIError(
                     "Viettel AI TTS trả về phản hồi JSON không hợp lệ"
@@ -546,6 +617,7 @@ class ViettelAIClient:
             ) as resp:
                 raw = await resp.read()
                 status = resp.status
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
             raise ViettelAIConnectionError(
                 _sanitize_message(f"Lỗi kết nối Viettel AI STT: {err}", self._token)
@@ -560,12 +632,15 @@ class ViettelAIClient:
                 code=code,
                 message=message,
                 secret=self._token,
+                retry_after=retry_after,
             )
 
         decoded_ok, payload = _try_decode_json(raw)
         if not decoded_ok:
             raise ViettelAIAPIError(
-                f"Phản hồi Viettel AI STT không phải JSON hợp lệ (HTTP {status})"
+                f"Phản hồi Viettel AI STT không phải JSON hợp lệ (HTTP {status})",
+                http_status=status if status >= 400 else None,
+                retry_after=retry_after,
             )
 
         if status >= 400:
@@ -576,6 +651,7 @@ class ViettelAIClient:
                 code=code,
                 message=message,
                 secret=self._token,
+                retry_after=retry_after,
             )
 
         if isinstance(payload, dict):
@@ -589,6 +665,7 @@ class ViettelAIClient:
                     code=code,
                     message=message,
                     secret=self._token,
+                    retry_after=retry_after,
                 )
 
         text = extract_stt_text(payload)
@@ -631,6 +708,7 @@ class ViettelAIClient:
             ) as resp:
                 raw = await resp.read()
                 status = resp.status
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
             raise ViettelAIConnectionError(
                 _sanitize_message(f"Lỗi kết nối Viettel AI ANPR: {err}", self._token)
@@ -645,12 +723,15 @@ class ViettelAIClient:
                 code=code,
                 message=message,
                 secret=self._token,
+                retry_after=retry_after,
             )
 
         decoded_ok, payload = _try_decode_json(raw)
         if not decoded_ok:
             raise ViettelAIAPIError(
-                f"Phản hồi Viettel AI ANPR không phải JSON hợp lệ (HTTP {status})"
+                f"Phản hồi Viettel AI ANPR không phải JSON hợp lệ (HTTP {status})",
+                http_status=status if status >= 400 else None,
+                retry_after=retry_after,
             )
 
         if status >= 400:
@@ -661,6 +742,7 @@ class ViettelAIClient:
                 code=code,
                 message=message,
                 secret=self._token,
+                retry_after=retry_after,
             )
 
         if not isinstance(payload, dict):
@@ -681,6 +763,7 @@ class ViettelAIClient:
                     code=code,
                     message=message,
                     secret=self._token,
+                    retry_after=retry_after,
                 )
 
         if "number" not in payload:
@@ -696,6 +779,7 @@ class ViettelAIClient:
                     code=response_code,
                     message=message,
                     secret=self._token,
+                    retry_after=retry_after,
                 )
             _LOGGER.warning(
                 "Không tìm thấy trường 'number' trong phản hồi Viettel AI ANPR; cấu trúc khóa: %s",
@@ -755,8 +839,8 @@ class ModelHubClient:
         self,
         url: str,
         payload: dict[str, Any],
-    ) -> tuple[int, bytes, str]:
-        """Execute one Model Hub TTS HTTP request and return (status, raw, content_type)."""
+    ) -> tuple[int, bytes, str, float | None]:
+        """Execute one Model Hub TTS HTTP request and return (status, raw, content_type, retry_after)."""
         timeout = aiohttp.ClientTimeout(total=TTS_TIMEOUT_SECONDS)
         try:
             async with self._session.post(
@@ -770,6 +854,7 @@ class ModelHubClient:
                     resp.status,
                     raw,
                     resp.headers.get("Content-Type", "").lower(),
+                    _parse_retry_after(resp.headers.get("Retry-After")),
                 )
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
             raise ViettelAIConnectionError(
@@ -781,6 +866,7 @@ class ModelHubClient:
         status: int,
         raw: bytes,
         content_type: str,
+        retry_after: float | None = None,
     ) -> None:
         """Inspect non-audio or error TTS response and raise a classified error."""
         decoded_ok, decoded = _try_decode_json(raw)
@@ -794,6 +880,7 @@ class ModelHubClient:
                 secret=self._api_key,
                 error_type=err_type,
                 auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+                retry_after=retry_after,
             )
         if status in (401, 403, 402, 429):
             raise _build_classified_error(
@@ -803,9 +890,14 @@ class ModelHubClient:
                 message=None,
                 secret=self._api_key,
                 auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+                retry_after=retry_after,
             )
         if status >= 400:
-            raise ViettelAIAPIError(f"Lỗi Model Hub TTS (HTTP {status})")
+            raise ViettelAIAPIError(
+                f"Lỗi Model Hub TTS (HTTP {status})",
+                http_status=status,
+                retry_after=retry_after,
+            )
         if "application/json" in content_type:
             raise ViettelAIAPIError("Model Hub TTS trả về phản hồi JSON không hợp lệ")
 
@@ -841,7 +933,7 @@ class ModelHubClient:
                 payload["speed"] = float(speed)
                 sent_extra = True
 
-        status, raw, content_type = await self._post_tts(url, payload)
+        status, raw, content_type, retry_after = await self._post_tts(url, payload)
 
         if sent_extra and status == 400:
             decoded_ok, decoded = _try_decode_json(raw)
@@ -851,7 +943,9 @@ class ModelHubClient:
             if not _is_auth_error(status, code, err_type) and not _is_quota_or_expiry_error(
                 status, code, message, err_type
             ):
-                retry_status, retry_raw, retry_ct = await self._post_tts(url, base_payload)
+                retry_status, retry_raw, retry_ct, retry_ra = await self._post_tts(
+                    url, base_payload
+                )
                 retry_looks_json = (
                     "application/json" in retry_ct
                     or retry_raw.lstrip().startswith(b"{")
@@ -864,13 +958,20 @@ class ModelHubClient:
                             "Model Hub TTS từ chối tham số voice/speed; tự động gửi lại không kèm các tham số này từ nay về sau"
                         )
                     return retry_raw
-                status, raw, content_type = retry_status, retry_raw, retry_ct
+                status, raw, content_type, retry_after = (
+                    retry_status,
+                    retry_raw,
+                    retry_ct,
+                    retry_ra,
+                )
 
         looks_like_json = "application/json" in content_type or raw.lstrip().startswith(
             b"{"
         )
         if status >= 400 or looks_like_json:
-            self._handle_tts_error_response(status, raw, content_type)
+            self._handle_tts_error_response(
+                status, raw, content_type, retry_after=retry_after
+            )
 
         if not raw:
             raise ViettelAIAPIError("Model Hub TTS trả về dữ liệu âm thanh rỗng")
@@ -911,6 +1012,7 @@ class ModelHubClient:
             ) as resp:
                 raw = await resp.read()
                 status = resp.status
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
             raise ViettelAIConnectionError(
                 _sanitize_message(f"Lỗi kết nối Model Hub STT: {err}", self._api_key)
@@ -929,12 +1031,15 @@ class ModelHubClient:
                 secret=self._api_key,
                 error_type=err_type,
                 auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+                retry_after=retry_after,
             )
 
         decoded_ok, payload = _try_decode_json(raw)
         if not decoded_ok:
             raise ViettelAIAPIError(
-                f"Phản hồi Model Hub STT không phải JSON hợp lệ (HTTP {status})"
+                f"Phản hồi Model Hub STT không phải JSON hợp lệ (HTTP {status})",
+                http_status=status if status >= 400 else None,
+                retry_after=retry_after,
             )
 
         if status >= 400:
@@ -947,6 +1052,7 @@ class ModelHubClient:
                 secret=self._api_key,
                 error_type=err_type,
                 auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+                retry_after=retry_after,
             )
 
         if isinstance(payload, dict) and "error" in payload and payload.get("error"):
@@ -959,6 +1065,7 @@ class ModelHubClient:
                 secret=self._api_key,
                 error_type=err_type,
                 auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+                retry_after=retry_after,
             )
 
         if isinstance(payload, dict) and isinstance(payload.get("text"), str):

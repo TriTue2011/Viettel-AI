@@ -88,6 +88,8 @@ class FakeViettelServer:
     server: TestServer
     valid_token: str = VALID_TEST_TOKEN
     valid_model_hub_key: str = VALID_MODEL_HUB_KEY
+    valid_tokens: set[str] | None = None
+    valid_model_hub_keys: set[str] | None = None
     requests: list[dict[str, Any]] = field(default_factory=list)
     tts_handler: Any = None
     voices_handler: Any = None
@@ -134,8 +136,15 @@ class FakeViettelServer:
     def model_hub_base_url(self) -> str:
         return f"{self.base_url}/model-as-a-service/v1"
 
+    def _is_valid_token(self, token: str | None) -> bool:
+        if self.valid_tokens is not None:
+            return token in self.valid_tokens
+        return token == self.valid_token
+
     def _is_valid_bearer(self, request: web.Request) -> bool:
         auth = request.headers.get("Authorization", "")
+        if self.valid_model_hub_keys is not None:
+            return any(auth == f"Bearer {k}" for k in self.valid_model_hub_keys)
         return auth == f"Bearer {self.valid_model_hub_key}"
 
     async def handle_tts(self, request: web.Request) -> web.StreamResponse:
@@ -152,7 +161,7 @@ class FakeViettelServer:
         if self.tts_handler is not None:
             return await self.tts_handler(request, body)
 
-        if body.get("token") != self.valid_token:
+        if not self._is_valid_token(body.get("token")):
             return web.json_response(
                 {
                     "code": 401,
@@ -218,7 +227,7 @@ class FakeViettelServer:
 
         token_part = parts.get("token", {})
         token_val = token_part.get("data", b"").decode("utf-8")
-        if token_val != self.valid_token:
+        if not self._is_valid_token(token_val):
             return web.json_response(
                 {
                     "code": 401,
@@ -327,7 +336,7 @@ class FakeViettelServer:
 
         token_part = parts.get("token", {})
         token_val = token_part.get("data", b"").decode("utf-8")
-        if token_val != self.valid_token:
+        if not self._is_valid_token(token_val):
             return web.json_response(
                 {
                     "code": 401,
@@ -395,11 +404,13 @@ class FakeConfigEntry:
         title: str = "Viettel AI",
         unique_id: str | None = None,
         domain: str = "viettel_ai",
+        version: int = 2,
     ) -> None:
         self.entry_id = entry_id
         self.domain = domain
         self.title = title
         self.unique_id = unique_id
+        self.version = version
         self.data = dict(data or {})
         self.options = dict(options or {})
         self.update_listeners: list[Any] = []
@@ -439,6 +450,34 @@ class FakeConfigEntriesManager:
         if domain is None:
             return list(self._entries.values())
         return [e for e in self._entries.values() if e.domain == domain]
+
+    def async_update_entry(
+        self,
+        entry: FakeConfigEntry,
+        *,
+        unique_id: str | None | object = ...,
+        title: str | object = ...,
+        data: dict[str, Any] | object = ...,
+        options: dict[str, Any] | object = ...,
+        version: int | object = ...,
+    ) -> bool:
+        changed = False
+        if unique_id is not ... and entry.unique_id != unique_id:
+            entry.unique_id = unique_id  # type: ignore[assignment]
+            changed = True
+        if title is not ... and entry.title != title:
+            entry.title = title  # type: ignore[assignment]
+            changed = True
+        if data is not ...:
+            entry.data = dict(data)  # type: ignore[arg-type]
+            changed = True
+        if options is not ...:
+            entry.options = dict(options)  # type: ignore[arg-type]
+            changed = True
+        if version is not ... and entry.version != version:
+            entry.version = version  # type: ignore[assignment]
+            changed = True
+        return changed
 
 
 class FakeServiceRegistry:

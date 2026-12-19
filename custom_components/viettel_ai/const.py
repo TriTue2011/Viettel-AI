@@ -45,11 +45,21 @@ STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024
 # Configuration and option keys
 CONF_TOKEN = "token"
 CONF_MODEL_HUB_API_KEY = "model_hub_api_key"
+CONF_TRAI_NGHIEM_KEYS = "trai_nghiem_keys"
+CONF_MODEL_HUB_KEYS = "model_hub_keys"
+CONF_KEY_ID = "id"
+CONF_KEY_VALUE = "key"
+CONF_KEY_LABEL = "label"
+CONF_KEY_ENABLED = "enabled"
+CONF_KEY_TYPE = "key_type"
+CONF_ADD_ANOTHER = "add_another"
+CONF_MOVE_DIRECTION = "direction"
 CONF_SOURCE_MODE = "source_mode"
 CONF_VOICE = "voice"
 CONF_SPEED = "speed"
 CONF_FORMAT = "format"
 CONF_WITHOUT_FILTER = "without_filter"
+CONFIG_ENTRY_VERSION = 2
 
 # Source modes & failover cooldown
 SOURCE_TRAI_NGHIEM = "trai_nghiem"
@@ -61,10 +71,14 @@ VALID_SOURCE_MODES: tuple[str, ...] = (
     SOURCE_TRAI_NGHIEM_TRUOC,
 )
 SOURCE_COOLDOWN_SECONDS = 3600.0
+RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+MAX_TRANSIENT_COOLDOWN_SECONDS = 60.0
+DEFAULT_TRANSIENT_COOLDOWN_SECONDS = 0.0
 
 # Operations & dispatcher signal
 OP_TTS = "tts"
 OP_STT = "stt"
+OP_ANPR = "anpr"
 SIGNAL_SOURCE_UPDATE_FMT = f"{DOMAIN}_source_update_{{entry_id}}"
 
 # Audio format mapping for Viettel AI `tts_return_option`

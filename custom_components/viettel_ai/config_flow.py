@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 from typing import Any
@@ -24,13 +25,23 @@ from .api import (
     sanitize_secrets,
 )
 from .const import (
+    CONF_ADD_ANOTHER,
     CONF_FORMAT,
+    CONF_KEY_ENABLED,
+    CONF_KEY_ID,
+    CONF_KEY_LABEL,
+    CONF_KEY_TYPE,
+    CONF_KEY_VALUE,
     CONF_MODEL_HUB_API_KEY,
+    CONF_MODEL_HUB_KEYS,
+    CONF_MOVE_DIRECTION,
     CONF_SOURCE_MODE,
     CONF_SPEED,
     CONF_TOKEN,
+    CONF_TRAI_NGHIEM_KEYS,
     CONF_VOICE,
     CONF_WITHOUT_FILTER,
+    CONFIG_ENTRY_VERSION,
     DEFAULT_FORMAT,
     DEFAULT_SPEED,
     DEFAULT_VOICE,
@@ -47,15 +58,103 @@ from .const import (
     SPEED_STEP,
     VALID_SOURCE_MODES,
 )
-from .providers import get_effective_config, resolve_default_source_mode
+from .providers import (
+    APIKeyConfig,
+    assign_effective_labels,
+    compute_key_id,
+    get_effective_keys_and_mode,
+    mask_secret,
+    normalize_key_list,
+    resolve_default_source_mode,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+_GROUP_DISPLAY_NAMES: dict[str, str] = {
+    SOURCE_TRAI_NGHIEM: "Trải nghiệm",
+    SOURCE_MODEL_HUB: "Model Hub",
+}
+
+_KEY_TYPE_OPTIONS: tuple[tuple[str, str], ...] = (
+    (SOURCE_TRAI_NGHIEM, "Gói Trải nghiệm"),
+    (SOURCE_MODEL_HUB, "Model Hub"),
+)
 
 _SOURCE_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     (SOURCE_TRAI_NGHIEM_TRUOC, "Gói Trải nghiệm trước (tự chuyển Model Hub)"),
     (SOURCE_TRAI_NGHIEM, "Chỉ gói Trải nghiệm"),
     (SOURCE_MODEL_HUB, "Chỉ Model Hub"),
 )
+
+_DIRECTION_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("up", "Lên trên"),
+    ("down", "Xuống dưới"),
+    ("top", "Lên đầu"),
+    ("bottom", "Xuống cuối"),
+)
+
+_VALID_KEY_TYPES: tuple[str, ...] = (SOURCE_TRAI_NGHIEM, SOURCE_MODEL_HUB)
+
+
+def _format_keys_summary(
+    trial_keys: list[APIKeyConfig], mh_keys: list[APIKeyConfig]
+) -> str:
+    """Format a secret-safe summary of configured keys."""
+    all_keys = [*trial_keys, *mh_keys]
+    if not all_keys:
+        return "Chưa có khoá nào."
+
+    label_map = assign_effective_labels(all_keys)
+    lines: list[str] = []
+    for item in all_keys:
+        group_name = _GROUP_DISPLAY_NAMES.get(item.group, item.group)
+        effective_label = label_map.get(item.key_id, group_name)
+        status = "bật" if item.enabled else "tắt"
+        lines.append(
+            f"- [{group_name}] {effective_label} ({mask_secret(item.key)}) — {status}"
+        )
+    return "\n".join(lines)
+
+
+def _compute_unique_id_from_keys(
+    trial_keys: list[APIKeyConfig], mh_keys: list[APIKeyConfig]
+) -> str:
+    """Compute a 16-hex-char SHA-256 unique_id without exposing raw secrets."""
+    payload = [
+        (
+            SOURCE_TRAI_NGHIEM,
+            sorted(item.key.strip() for item in trial_keys if item.key.strip()),
+        ),
+        (
+            SOURCE_MODEL_HUB,
+            sorted(item.key.strip() for item in mh_keys if item.key.strip()),
+        ),
+    ]
+    seed = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+
+def _has_duplicate_key(
+    key: str, trial_keys: list[APIKeyConfig], mh_keys: list[APIKeyConfig]
+) -> bool:
+    """Return True if the stripped key already exists in either key group."""
+    cleaned = key.strip()
+    if not cleaned:
+        return False
+    return any(item.key.strip() == cleaned for item in (*trial_keys, *mh_keys))
+
+
+def _build_key_type_selector() -> selector.SelectSelector:
+    """Build the dropdown selector for choosing a credential group."""
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=[
+                selector.SelectOptionDict(value=value, label=label)
+                for value, label in _KEY_TYPE_OPTIONS
+            ],
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
 
 
 def _build_source_mode_selector() -> selector.SelectSelector:
@@ -76,6 +175,84 @@ def _build_password_selector() -> selector.TextSelector:
     return selector.TextSelector(
         selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
     )
+
+
+def _build_text_selector() -> selector.TextSelector:
+    """Build a plain text selector for optional key labels."""
+    return selector.TextSelector(
+        selector.TextSelectorConfig(type=selector.TextSelectorType.TEXT)
+    )
+
+
+def _build_direction_selector() -> selector.SelectSelector:
+    """Build the dropdown selector for reordering keys."""
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=[
+                selector.SelectOptionDict(value=value, label=label)
+                for value, label in _DIRECTION_OPTIONS
+            ],
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
+def _build_key_picker_selector(
+    trial_keys: list[APIKeyConfig],
+    mh_keys: list[APIKeyConfig],
+    *,
+    label_map: dict[str, str] | None = None,
+) -> selector.SelectSelector:
+    """Build a dropdown selector listing keys by key_id with masked labels."""
+    all_keys = [*trial_keys, *mh_keys]
+    effective_labels = (
+        label_map if label_map is not None else assign_effective_labels(all_keys)
+    )
+    options: list[selector.SelectOptionDict] = []
+    for item in all_keys:
+        group_name = _GROUP_DISPLAY_NAMES.get(item.group, item.group)
+        effective_label = effective_labels.get(item.key_id, group_name)
+        status = "Bật" if item.enabled else "Tắt"
+        options.append(
+            selector.SelectOptionDict(
+                value=item.key_id,
+                label=f"[{group_name}] {effective_label} ({mask_secret(item.key)}) — {status}",
+            )
+        )
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=options,
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
+def _move_key_in_list(
+    items: list[APIKeyConfig], key_id: str, direction: str
+) -> list[APIKeyConfig]:
+    """Return a new list with the matching key moved in the given direction."""
+    result = list(items)
+    if len(result) < 2:
+        return result
+
+    idx = next((i for i, item in enumerate(result) if item.key_id == key_id), -1)
+    if idx < 0:
+        return result
+
+    target = result.pop(idx)
+    if direction == "up":
+        new_idx = max(0, idx - 1)
+    elif direction == "down":
+        new_idx = min(len(result), idx + 1)
+    elif direction == "top":
+        new_idx = 0
+    elif direction == "bottom":
+        new_idx = len(result)
+    else:
+        new_idx = idx
+
+    result.insert(new_idx, target)
+    return result
 
 
 def _normalize_speed(raw_speed: Any) -> float:
@@ -107,17 +284,6 @@ def _parse_bool(raw_value: Any, default: bool = DEFAULT_WITHOUT_FILTER) -> bool:
     return default
 
 
-def _compute_unique_id(token: str, model_hub_key: str) -> str:
-    """Compute a 16-hex-char SHA-256 unique_id without exposing raw secrets."""
-    if token and model_hub_key:
-        seed = f"{token}:{model_hub_key}"
-    elif model_hub_key:
-        seed = f"mh:{model_hub_key}"
-    else:
-        seed = token
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
-
-
 def _validate_source_mode(
     requested_mode: str,
     has_token: bool,
@@ -140,138 +306,269 @@ def _validate_source_mode(
     return requested_mode
 
 
-async def _async_validate_credentials(
+def _normalize_options_after_key_change(
+    options: dict[str, Any],
+    trial_keys: list[APIKeyConfig],
+    mh_keys: list[APIKeyConfig],
+) -> dict[str, Any]:
+    """Preserve TTS options and adjust source_mode if a pinned group has no enabled key."""
+    has_trial = any(item.enabled for item in trial_keys)
+    has_mh = any(item.enabled for item in mh_keys)
+
+    raw_mode = options.get(CONF_SOURCE_MODE)
+    mode = raw_mode.strip() if isinstance(raw_mode, str) else ""
+    if mode not in VALID_SOURCE_MODES:
+        mode = resolve_default_source_mode(has_trial, has_mh)
+    elif mode == SOURCE_TRAI_NGHIEM and not has_trial and has_mh:
+        mode = SOURCE_MODEL_HUB
+    elif mode == SOURCE_MODEL_HUB and not has_mh and has_trial:
+        mode = SOURCE_TRAI_NGHIEM
+
+    raw_voice = options.get(CONF_VOICE, DEFAULT_VOICE)
+    voice = raw_voice.strip() if isinstance(raw_voice, str) else ""
+    if not voice:
+        voice = DEFAULT_VOICE
+
+    speed = _normalize_speed(options.get(CONF_SPEED, DEFAULT_SPEED))
+
+    raw_format = options.get(CONF_FORMAT, DEFAULT_FORMAT)
+    audio_format = raw_format.strip().lower() if isinstance(raw_format, str) else ""
+    if audio_format not in (FORMAT_MP3, FORMAT_WAV):
+        audio_format = DEFAULT_FORMAT
+
+    without_filter = _parse_bool(
+        options.get(CONF_WITHOUT_FILTER, DEFAULT_WITHOUT_FILTER),
+        DEFAULT_WITHOUT_FILTER,
+    )
+
+    return {
+        CONF_SOURCE_MODE: mode,
+        CONF_VOICE: voice,
+        CONF_SPEED: speed,
+        CONF_FORMAT: audio_format,
+        CONF_WITHOUT_FILTER: without_filter,
+    }
+
+
+def _save_keys_and_options(
     hass: Any,
-    token: str,
-    model_hub_key: str,
-    errors: dict[str, str],
-    secrets: tuple[str, ...],
+    entry: config_entries.ConfigEntry | None,
+    trial_keys: list[APIKeyConfig],
+    mh_keys: list[APIKeyConfig],
+    new_options: dict[str, Any],
 ) -> None:
-    """Validate provided credentials via short TTS calls without logging secrets."""
+    """Persist normalized v2 key lists to entry.data and drop legacy single-key fields."""
+    if hass is None or entry is None:
+        return
+
+    new_data: dict[str, Any] = dict(entry.data) if entry.data else {}
+    new_data.pop(CONF_TOKEN, None)
+    new_data.pop(CONF_MODEL_HUB_API_KEY, None)
+    new_data[CONF_TRAI_NGHIEM_KEYS] = normalize_key_list(
+        trial_keys, SOURCE_TRAI_NGHIEM
+    )
+    new_data[CONF_MODEL_HUB_KEYS] = normalize_key_list(mh_keys, SOURCE_MODEL_HUB)
+
+    _ = new_options
+    hass.config_entries.async_update_entry(entry, data=new_data)
+
+
+async def _async_validate_single_key(
+    hass: Any,
+    key_type: str,
+    key_value: str,
+    secrets: tuple[str, ...],
+    errors: dict[str, str],
+) -> None:
+    """Validate a single API key via a short TTS call without logging secrets."""
     session = async_get_clientsession(hass)
+    all_secrets = (*secrets, key_value)
+    group_name = _GROUP_DISPLAY_NAMES.get(key_type, key_type)
 
-    if token:
-        client = ViettelAIClient(session, token)
-        try:
-            await client.async_validate_token()
-        except ViettelAIAuthError:
-            errors[CONF_TOKEN] = "invalid_auth"
-        except ViettelAIQuotaError:
-            errors[CONF_TOKEN] = "quota_exceeded"
-        except ViettelAIConnectionError:
-            errors["base"] = "cannot_connect"
-        except ViettelAIError as err:
-            _LOGGER.error(
-                "Lỗi khi kiểm tra token gói Trải nghiệm Viettel AI: %s",
-                sanitize_secrets(str(err), secrets),
-            )
-            errors["base"] = "unknown"
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.exception(
-                "Lỗi không xác định khi kiểm tra token gói Trải nghiệm Viettel AI"
-            )
-            errors["base"] = "unknown"
-
-    if model_hub_key and not errors:
-        mh_client = ModelHubClient(session, model_hub_key)
-        try:
-            await mh_client.async_validate_api_key()
-        except ViettelAIAuthError:
-            errors[CONF_MODEL_HUB_API_KEY] = "invalid_auth"
-        except ViettelAIQuotaError:
-            errors[CONF_MODEL_HUB_API_KEY] = "quota_exceeded"
-        except ViettelAIConnectionError:
-            errors["base"] = "cannot_connect"
-        except ViettelAIError as err:
-            _LOGGER.error(
-                "Lỗi khi kiểm tra API key Model Hub Viettel AI: %s",
-                sanitize_secrets(str(err), secrets),
-            )
-            errors["base"] = "unknown"
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.exception(
-                "Lỗi không xác định khi kiểm tra API key Model Hub Viettel AI"
-            )
-            errors["base"] = "unknown"
+    try:
+        if key_type == SOURCE_TRAI_NGHIEM:
+            await ViettelAIClient(session, key_value).async_validate_token()
+        else:
+            await ModelHubClient(session, key_value).async_validate_api_key()
+    except ViettelAIAuthError:
+        errors[CONF_KEY_VALUE] = "invalid_auth"
+    except ViettelAIQuotaError:
+        errors[CONF_KEY_VALUE] = "quota_exceeded"
+    except ViettelAIConnectionError:
+        errors["base"] = "cannot_connect"
+    except ViettelAIError as err:
+        _LOGGER.error(
+            "Lỗi khi kiểm tra khoá %s Viettel AI: %s",
+            group_name,
+            sanitize_secrets(str(err), all_secrets),
+        )
+        errors["base"] = "unknown"
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Lỗi không xác định khi kiểm tra khoá %s Viettel AI", group_name)
+        errors["base"] = "unknown"
 
 
 class ViettelAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Viettel AI."""
+    """Handle a multi-step config flow for Viettel AI."""
 
-    VERSION = 1
+    VERSION = CONFIG_ENTRY_VERSION
+
+    def __init__(self) -> None:
+        """Initialize temporary multi-key flow state."""
+        super().__init__()
+        self._trial_keys: list[APIKeyConfig] = []
+        self._mh_keys: list[APIKeyConfig] = []
+        self._pending_key_type: str = SOURCE_TRAI_NGHIEM
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Handle the initial step where the user configures API credentials."""
-        errors: dict[str, str] = {}
-        user_schema = vol.Schema(
+        """Select which credential group to add next."""
+        if user_input is not None:
+            raw_type = user_input.get(CONF_KEY_TYPE)
+            key_type = raw_type.strip() if isinstance(raw_type, str) else ""
+            self._pending_key_type = (
+                key_type if key_type in _VALID_KEY_TYPES else SOURCE_TRAI_NGHIEM
+            )
+            return await self.async_step_add_key()
+
+        schema = vol.Schema(
             {
-                vol.Optional(CONF_TOKEN, default=""): _build_password_selector(),
+                vol.Required(
+                    CONF_KEY_TYPE, default=self._pending_key_type
+                ): _build_key_type_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="user",
+            data_schema=schema,
+            description_placeholders={
+                "keys_summary": _format_keys_summary(self._trial_keys, self._mh_keys)
+            },
+        )
+
+    async def async_step_add_key(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Prompt for a single API key and optional label, then validate it."""
+        key_type = (
+            self._pending_key_type
+            if self._pending_key_type in _VALID_KEY_TYPES
+            else SOURCE_TRAI_NGHIEM
+        )
+        key_type_name = _GROUP_DISPLAY_NAMES.get(key_type, key_type)
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            raw_val = user_input.get(CONF_KEY_VALUE)
+            key_val = raw_val.strip() if isinstance(raw_val, str) else ""
+            raw_label = user_input.get(CONF_KEY_LABEL)
+            label = raw_label.strip() if isinstance(raw_label, str) else ""
+
+            if not key_val:
+                errors[CONF_KEY_VALUE] = "empty_key"
+            elif _has_duplicate_key(key_val, self._trial_keys, self._mh_keys):
+                errors[CONF_KEY_VALUE] = "duplicate_key"
+            else:
+                secrets = tuple(
+                    item.key for item in (*self._trial_keys, *self._mh_keys)
+                ) + (key_val,)
+                await _async_validate_single_key(
+                    self.hass, key_type, key_val, secrets, errors
+                )
+
+            if not errors:
+                new_key = APIKeyConfig(
+                    key_id=compute_key_id(key_type, key_val),
+                    group=key_type,
+                    key=key_val,
+                    label=label,
+                    enabled=True,
+                )
+                if key_type == SOURCE_TRAI_NGHIEM:
+                    self._trial_keys.append(new_key)
+                else:
+                    self._mh_keys.append(new_key)
+                return await self.async_step_more()
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_KEY_VALUE, default=""): _build_password_selector(),
+                vol.Optional(CONF_KEY_LABEL, default=""): _build_text_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="add_key",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "key_type_name": key_type_name,
+                "keys_summary": _format_keys_summary(self._trial_keys, self._mh_keys),
+            },
+        )
+
+    async def async_step_more(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Ask whether to add another key or finish setup with a source mode."""
+        has_trial = bool(self._trial_keys)
+        has_mh = bool(self._mh_keys)
+        default_mode = resolve_default_source_mode(has_trial, has_mh)
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            add_another = _parse_bool(user_input.get(CONF_ADD_ANOTHER, False), False)
+            if add_another:
+                return await self.async_step_user()
+
+            raw_mode = user_input.get(CONF_SOURCE_MODE)
+            requested_mode = raw_mode.strip() if isinstance(raw_mode, str) else ""
+            effective_mode = _validate_source_mode(
+                requested_mode, has_trial, has_mh, errors
+            )
+            if not errors:
+                unique_id = _compute_unique_id_from_keys(
+                    self._trial_keys, self._mh_keys
+                )
+                await self.async_set_unique_id(unique_id)
+                self._abort_if_unique_id_configured()
+
+                return self.async_create_entry(
+                    title="Viettel AI",
+                    data={
+                        CONF_TRAI_NGHIEM_KEYS: [
+                            item.to_dict() for item in self._trial_keys
+                        ],
+                        CONF_MODEL_HUB_KEYS: [
+                            item.to_dict() for item in self._mh_keys
+                        ],
+                    },
+                    options={
+                        CONF_SOURCE_MODE: effective_mode,
+                        CONF_VOICE: DEFAULT_VOICE,
+                        CONF_SPEED: DEFAULT_SPEED,
+                        CONF_FORMAT: DEFAULT_FORMAT,
+                        CONF_WITHOUT_FILTER: DEFAULT_WITHOUT_FILTER,
+                    },
+                )
+
+        schema = vol.Schema(
+            {
                 vol.Optional(
-                    CONF_MODEL_HUB_API_KEY, default=""
-                ): _build_password_selector(),
+                    CONF_ADD_ANOTHER, default=False
+                ): selector.BooleanSelector(),
                 vol.Optional(
-                    CONF_SOURCE_MODE, default=SOURCE_TRAI_NGHIEM_TRUOC
+                    CONF_SOURCE_MODE, default=default_mode
                 ): _build_source_mode_selector(),
             }
         )
-
-        if user_input is not None:
-            raw_token = user_input.get(CONF_TOKEN)
-            token = raw_token.strip() if isinstance(raw_token, str) else ""
-            raw_mh_key = user_input.get(CONF_MODEL_HUB_API_KEY)
-            model_hub_key = raw_mh_key.strip() if isinstance(raw_mh_key, str) else ""
-            secrets = (token, model_hub_key)
-
-            if not token and not model_hub_key:
-                errors["base"] = "no_api_key"
-            else:
-                raw_mode = user_input.get(CONF_SOURCE_MODE)
-                requested_mode = raw_mode.strip() if isinstance(raw_mode, str) else ""
-                effective_mode = _validate_source_mode(
-                    requested_mode,
-                    bool(token),
-                    bool(model_hub_key),
-                    errors,
-                )
-
-                if not errors:
-                    unique_id = _compute_unique_id(token, model_hub_key)
-                    await self.async_set_unique_id(unique_id)
-                    self._abort_if_unique_id_configured()
-
-                    await _async_validate_credentials(
-                        self.hass,
-                        token,
-                        model_hub_key,
-                        errors,
-                        secrets,
-                    )
-
-                if not errors:
-                    data: dict[str, Any] = {}
-                    if token:
-                        data[CONF_TOKEN] = token
-                    if model_hub_key:
-                        data[CONF_MODEL_HUB_API_KEY] = model_hub_key
-
-                    return self.async_create_entry(
-                        title="Viettel AI",
-                        data=data,
-                        options={
-                            CONF_SOURCE_MODE: effective_mode,
-                            CONF_VOICE: DEFAULT_VOICE,
-                            CONF_SPEED: DEFAULT_SPEED,
-                            CONF_FORMAT: DEFAULT_FORMAT,
-                            CONF_WITHOUT_FILTER: DEFAULT_WITHOUT_FILTER,
-                        },
-                    )
-
         return self.async_show_form(
-            step_id="user",
-            data_schema=user_schema,
+            step_id="more",
+            data_schema=schema,
             errors=errors,
+            description_placeholders={
+                "keys_summary": _format_keys_summary(self._trial_keys, self._mh_keys)
+            },
         )
 
     @staticmethod
@@ -284,7 +581,12 @@ class ViettelAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class ViettelAIOptionsFlow(config_entries.OptionsFlow):
-    """Handle options for the Viettel AI integration."""
+    """Handle multi-key management and TTS options for Viettel AI."""
+
+    def __init__(self) -> None:
+        """Initialize temporary options flow selection state."""
+        super().__init__()
+        self._selected_key_id: str = ""
 
     def _get_config_entry(self) -> config_entries.ConfigEntry | None:
         """Retrieve the associated config entry across HA versions."""
@@ -301,20 +603,368 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
             entry = self.hass.config_entries.async_get_entry(self.handler)
         return entry
 
+    def _load_state(
+        self,
+    ) -> tuple[
+        config_entries.ConfigEntry | None,
+        list[APIKeyConfig],
+        list[APIKeyConfig],
+        str,
+        dict[str, Any],
+    ]:
+        """Load current entry, normalized key lists, effective mode, and base options."""
+        entry = self._get_config_entry()
+        raw_options: dict[str, Any] = (
+            dict(entry.options) if entry is not None and entry.options else {}
+        )
+        if entry is not None:
+            trial_keys, mh_keys, mode = get_effective_keys_and_mode(entry)
+        else:
+            trial_keys, mh_keys, mode = [], [], SOURCE_TRAI_NGHIEM_TRUOC
+
+        raw_voice = raw_options.get(CONF_VOICE, DEFAULT_VOICE)
+        voice = raw_voice.strip() if isinstance(raw_voice, str) else ""
+        if not voice:
+            voice = DEFAULT_VOICE
+
+        speed = _normalize_speed(raw_options.get(CONF_SPEED, DEFAULT_SPEED))
+
+        raw_format = raw_options.get(CONF_FORMAT, DEFAULT_FORMAT)
+        audio_format = (
+            raw_format.strip().lower() if isinstance(raw_format, str) else ""
+        )
+        if audio_format not in (FORMAT_MP3, FORMAT_WAV):
+            audio_format = DEFAULT_FORMAT
+
+        without_filter = _parse_bool(
+            raw_options.get(CONF_WITHOUT_FILTER, DEFAULT_WITHOUT_FILTER),
+            DEFAULT_WITHOUT_FILTER,
+        )
+
+        base_options: dict[str, Any] = {
+            CONF_SOURCE_MODE: mode,
+            CONF_VOICE: voice,
+            CONF_SPEED: speed,
+            CONF_FORMAT: audio_format,
+            CONF_WITHOUT_FILTER: without_filter,
+        }
+        return (entry, list(trial_keys), list(mh_keys), mode, base_options)
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Manage Viettel AI credentials, source mode, and TTS options."""
-        entry = self._get_config_entry()
-        current: dict[str, Any] = dict(entry.options) if entry is not None else {}
-        if entry is not None:
-            current_token, current_mh_key, current_mode = get_effective_config(entry)
-        else:
-            current_token, current_mh_key, current_mode = (
-                "",
-                "",
-                SOURCE_TRAI_NGHIEM_TRUOC,
+        """Show the options menu for managing keys and TTS settings."""
+        _, trial_keys, mh_keys, _, _ = self._load_state()
+        return self.async_show_menu(
+            step_id="init",
+            menu_options=[
+                "add_key",
+                "edit_key",
+                "reorder_keys",
+                "remove_key",
+                "settings",
+            ],
+            description_placeholders={
+                "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+            },
+        )
+
+    async def async_step_add_key(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Add and validate a new API key in either group."""
+        entry, trial_keys, mh_keys, _, base_options = self._load_state()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            raw_type = user_input.get(CONF_KEY_TYPE)
+            key_type = raw_type.strip() if isinstance(raw_type, str) else ""
+            if key_type not in _VALID_KEY_TYPES:
+                key_type = SOURCE_TRAI_NGHIEM
+
+            raw_val = user_input.get(CONF_KEY_VALUE)
+            key_val = raw_val.strip() if isinstance(raw_val, str) else ""
+            raw_label = user_input.get(CONF_KEY_LABEL)
+            label = raw_label.strip() if isinstance(raw_label, str) else ""
+
+            if not key_val:
+                errors[CONF_KEY_VALUE] = "empty_key"
+            elif _has_duplicate_key(key_val, trial_keys, mh_keys):
+                errors[CONF_KEY_VALUE] = "duplicate_key"
+            else:
+                secrets = tuple(item.key for item in (*trial_keys, *mh_keys)) + (
+                    key_val,
+                )
+                await _async_validate_single_key(
+                    self.hass, key_type, key_val, secrets, errors
+                )
+
+            if not errors:
+                new_key = APIKeyConfig(
+                    key_id=compute_key_id(key_type, key_val),
+                    group=key_type,
+                    key=key_val,
+                    label=label,
+                    enabled=True,
+                )
+                if key_type == SOURCE_TRAI_NGHIEM:
+                    trial_keys.append(new_key)
+                else:
+                    mh_keys.append(new_key)
+
+                new_options = _normalize_options_after_key_change(
+                    base_options, trial_keys, mh_keys
+                )
+                _save_keys_and_options(
+                    self.hass, entry, trial_keys, mh_keys, new_options
+                )
+                return self.async_create_entry(title="", data=new_options)
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_KEY_TYPE, default=SOURCE_TRAI_NGHIEM
+                ): _build_key_type_selector(),
+                vol.Required(CONF_KEY_VALUE, default=""): _build_password_selector(),
+                vol.Optional(CONF_KEY_LABEL, default=""): _build_text_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="add_key",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+            },
+        )
+
+    async def async_step_edit_key(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Select a configured key to edit its label or enabled status."""
+        _, trial_keys, mh_keys, _, _ = self._load_state()
+        all_keys = [*trial_keys, *mh_keys]
+        if not all_keys:
+            return self.async_show_form(
+                step_id="edit_key",
+                data_schema=vol.Schema({}),
+                errors={"base": "no_api_key"},
+                description_placeholders={
+                    "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+                },
             )
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            raw_id = user_input.get(CONF_KEY_ID)
+            selected_id = raw_id.strip() if isinstance(raw_id, str) else ""
+            if any(item.key_id == selected_id for item in all_keys):
+                self._selected_key_id = selected_id
+                return await self.async_step_edit_key_detail()
+            errors[CONF_KEY_ID] = "unknown"
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_KEY_ID, default=all_keys[0].key_id
+                ): _build_key_picker_selector(trial_keys, mh_keys),
+            }
+        )
+        return self.async_show_form(
+            step_id="edit_key",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+            },
+        )
+
+    async def async_step_edit_key_detail(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Edit the label and enabled state of the selected key without API calls."""
+        entry, trial_keys, mh_keys, _, base_options = self._load_state()
+        target = next(
+            (
+                item
+                for item in (*trial_keys, *mh_keys)
+                if item.key_id == self._selected_key_id
+            ),
+            None,
+        )
+        if target is None:
+            return await self.async_step_edit_key()
+
+        if user_input is not None:
+            raw_label = user_input.get(CONF_KEY_LABEL, target.label)
+            new_label = raw_label.strip() if isinstance(raw_label, str) else ""
+            new_enabled = _parse_bool(
+                user_input.get(CONF_KEY_ENABLED, target.enabled), target.enabled
+            )
+
+            updated = APIKeyConfig(
+                key_id=target.key_id,
+                group=target.group,
+                key=target.key,
+                label=new_label,
+                enabled=new_enabled,
+            )
+            new_trial = [
+                updated if item.key_id == target.key_id else item
+                for item in trial_keys
+            ]
+            new_mh = [
+                updated if item.key_id == target.key_id else item for item in mh_keys
+            ]
+
+            new_options = _normalize_options_after_key_change(
+                base_options, new_trial, new_mh
+            )
+            _save_keys_and_options(self.hass, entry, new_trial, new_mh, new_options)
+            return self.async_create_entry(title="", data=new_options)
+
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_KEY_LABEL, default=target.label
+                ): _build_text_selector(),
+                vol.Required(
+                    CONF_KEY_ENABLED, default=target.enabled
+                ): selector.BooleanSelector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="edit_key_detail",
+            data_schema=schema,
+            description_placeholders={
+                "masked_key": mask_secret(target.key),
+                "key_type_name": _GROUP_DISPLAY_NAMES.get(target.group, target.group),
+            },
+        )
+
+    async def async_step_reorder_keys(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Reorder keys within a group that has at least two keys."""
+        entry, trial_keys, mh_keys, _, base_options = self._load_state()
+        eligible_trial = trial_keys if len(trial_keys) >= 2 else []
+        eligible_mh = mh_keys if len(mh_keys) >= 2 else []
+        eligible_all = [*eligible_trial, *eligible_mh]
+
+        if not eligible_all:
+            return self.async_show_form(
+                step_id="reorder_keys",
+                data_schema=vol.Schema({}),
+                errors={"base": "not_enough_keys"},
+                description_placeholders={
+                    "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+                },
+            )
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            raw_id = user_input.get(CONF_KEY_ID)
+            selected_id = raw_id.strip() if isinstance(raw_id, str) else ""
+            raw_dir = user_input.get(CONF_MOVE_DIRECTION)
+            direction = raw_dir.strip() if isinstance(raw_dir, str) else ""
+
+            if any(item.key_id == selected_id for item in eligible_trial):
+                trial_keys = _move_key_in_list(trial_keys, selected_id, direction)
+            elif any(item.key_id == selected_id for item in eligible_mh):
+                mh_keys = _move_key_in_list(mh_keys, selected_id, direction)
+            else:
+                errors[CONF_KEY_ID] = "unknown"
+
+            if not errors:
+                new_options = _normalize_options_after_key_change(
+                    base_options, trial_keys, mh_keys
+                )
+                _save_keys_and_options(
+                    self.hass, entry, trial_keys, mh_keys, new_options
+                )
+                return self.async_create_entry(title="", data=new_options)
+
+        label_map = assign_effective_labels([*trial_keys, *mh_keys])
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_KEY_ID, default=eligible_all[0].key_id
+                ): _build_key_picker_selector(
+                    eligible_trial, eligible_mh, label_map=label_map
+                ),
+                vol.Required(
+                    CONF_MOVE_DIRECTION, default="up"
+                ): _build_direction_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="reorder_keys",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+            },
+        )
+
+    async def async_step_remove_key(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Remove a configured key while ensuring at least one key remains."""
+        entry, trial_keys, mh_keys, _, base_options = self._load_state()
+        all_keys = [*trial_keys, *mh_keys]
+        if not all_keys:
+            return self.async_show_form(
+                step_id="remove_key",
+                data_schema=vol.Schema({}),
+                errors={"base": "no_api_key"},
+                description_placeholders={
+                    "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+                },
+            )
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if len(all_keys) <= 1:
+                errors["base"] = "no_api_key"
+            else:
+                raw_id = user_input.get(CONF_KEY_ID)
+                selected_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                new_trial = [item for item in trial_keys if item.key_id != selected_id]
+                new_mh = [item for item in mh_keys if item.key_id != selected_id]
+                if len(new_trial) + len(new_mh) == len(all_keys):
+                    errors[CONF_KEY_ID] = "unknown"
+                else:
+                    new_options = _normalize_options_after_key_change(
+                        base_options, new_trial, new_mh
+                    )
+                    _save_keys_and_options(
+                        self.hass, entry, new_trial, new_mh, new_options
+                    )
+                    return self.async_create_entry(title="", data=new_options)
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_KEY_ID, default=all_keys[0].key_id
+                ): _build_key_picker_selector(trial_keys, mh_keys),
+            }
+        )
+        return self.async_show_form(
+            step_id="remove_key",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+            },
+        )
+
+    async def async_step_settings(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Update source selection mode and default TTS options."""
+        entry, trial_keys, mh_keys, current_mode, base_options = self._load_state()
+        has_trial = any(item.enabled for item in trial_keys)
+        has_mh = any(item.enabled for item in mh_keys)
 
         voices: list[tuple[str, str]] = list(DEFAULT_VOICES)
         if entry is not None and getattr(self, "hass", None) is not None:
@@ -324,7 +974,7 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
                 voices = list(runtime_voices)
 
         voice_codes = {code for code, _ in voices}
-        raw_default_voice = str(current.get(CONF_VOICE, DEFAULT_VOICE)).strip()
+        raw_default_voice = str(base_options.get(CONF_VOICE, DEFAULT_VOICE)).strip()
         if raw_default_voice in voice_codes:
             default_voice = raw_default_voice
         elif DEFAULT_VOICE in voice_codes:
@@ -332,28 +982,15 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
         else:
             default_voice = voices[0][0]
 
-        default_speed = _normalize_speed(current.get(CONF_SPEED, DEFAULT_SPEED))
-        raw_default_format = (
-            str(current.get(CONF_FORMAT, DEFAULT_FORMAT)).strip().lower()
-        )
-        default_format = (
-            raw_default_format
-            if raw_default_format in (FORMAT_MP3, FORMAT_WAV)
-            else DEFAULT_FORMAT
-        )
+        default_speed = _normalize_speed(base_options.get(CONF_SPEED, DEFAULT_SPEED))
+        default_format = str(base_options.get(CONF_FORMAT, DEFAULT_FORMAT))
         default_without_filter = _parse_bool(
-            current.get(CONF_WITHOUT_FILTER, DEFAULT_WITHOUT_FILTER),
+            base_options.get(CONF_WITHOUT_FILTER, DEFAULT_WITHOUT_FILTER),
             DEFAULT_WITHOUT_FILTER,
         )
 
-        options_schema = vol.Schema(
+        settings_schema = vol.Schema(
             {
-                vol.Optional(
-                    CONF_TOKEN, default=current_token
-                ): _build_password_selector(),
-                vol.Optional(
-                    CONF_MODEL_HUB_API_KEY, default=current_mh_key
-                ): _build_password_selector(),
                 vol.Required(
                     CONF_SOURCE_MODE, default=current_mode
                 ): _build_source_mode_selector(),
@@ -394,70 +1031,25 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             errors: dict[str, str] = {}
 
-            if CONF_TOKEN in user_input:
-                raw_token = user_input.get(CONF_TOKEN)
-                new_token = raw_token.strip() if isinstance(raw_token, str) else ""
+            if CONF_SOURCE_MODE in user_input:
+                raw_mode = user_input.get(CONF_SOURCE_MODE)
+                requested_mode = raw_mode.strip() if isinstance(raw_mode, str) else ""
             else:
-                new_token = current_token
+                requested_mode = current_mode
+                if (
+                    requested_mode not in VALID_SOURCE_MODES
+                    or (requested_mode == SOURCE_TRAI_NGHIEM and not has_trial)
+                    or (requested_mode == SOURCE_MODEL_HUB and not has_mh)
+                ):
+                    requested_mode = resolve_default_source_mode(has_trial, has_mh)
 
-            if CONF_MODEL_HUB_API_KEY in user_input:
-                raw_mh_key = user_input.get(CONF_MODEL_HUB_API_KEY)
-                new_mh_key = raw_mh_key.strip() if isinstance(raw_mh_key, str) else ""
-            else:
-                new_mh_key = current_mh_key
-
-            secrets = (current_token, current_mh_key, new_token, new_mh_key)
-
-            if not new_token and not new_mh_key:
-                errors["base"] = "no_api_key"
-            else:
-                if CONF_SOURCE_MODE in user_input:
-                    raw_mode = user_input.get(CONF_SOURCE_MODE)
-                    requested_mode = (
-                        raw_mode.strip() if isinstance(raw_mode, str) else ""
-                    )
-                else:
-                    requested_mode = current_mode
-                    if (
-                        requested_mode not in VALID_SOURCE_MODES
-                        or (requested_mode == SOURCE_TRAI_NGHIEM and not new_token)
-                        or (
-                            requested_mode == SOURCE_MODEL_HUB and not new_mh_key
-                        )
-                    ):
-                        requested_mode = resolve_default_source_mode(
-                            bool(new_token), bool(new_mh_key)
-                        )
-
-                effective_mode = _validate_source_mode(
-                    requested_mode,
-                    bool(new_token),
-                    bool(new_mh_key),
-                    errors,
-                )
-
-                if not errors:
-                    token_to_validate = (
-                        new_token if new_token and new_token != current_token else ""
-                    )
-                    mh_key_to_validate = (
-                        new_mh_key
-                        if new_mh_key and new_mh_key != current_mh_key
-                        else ""
-                    )
-                    if token_to_validate or mh_key_to_validate:
-                        await _async_validate_credentials(
-                            self.hass,
-                            token_to_validate,
-                            mh_key_to_validate,
-                            errors,
-                            secrets,
-                        )
-
+            effective_mode = _validate_source_mode(
+                requested_mode, has_trial, has_mh, errors
+            )
             if errors:
                 return self.async_show_form(
-                    step_id="init",
-                    data_schema=options_schema,
+                    step_id="settings",
+                    data_schema=settings_schema,
                     errors=errors,
                 )
 
@@ -487,17 +1079,9 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
                 CONF_FORMAT: audio_format,
                 CONF_WITHOUT_FILTER: without_filter,
             }
-            if CONF_TOKEN in user_input or CONF_TOKEN in current:
-                new_options[CONF_TOKEN] = new_token
-            if CONF_MODEL_HUB_API_KEY in user_input or CONF_MODEL_HUB_API_KEY in current:
-                new_options[CONF_MODEL_HUB_API_KEY] = new_mh_key
-
-            return self.async_create_entry(
-                title="",
-                data=new_options,
-            )
+            return self.async_create_entry(title="", data=new_options)
 
         return self.async_show_form(
-            step_id="init",
-            data_schema=options_schema,
+            step_id="settings",
+            data_schema=settings_schema,
         )

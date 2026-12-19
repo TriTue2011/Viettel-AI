@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     DOMAIN,
+    OP_ANPR,
     OP_STT,
     OP_TTS,
     SOURCE_MODEL_HUB,
@@ -46,12 +47,20 @@ async def async_setup_entry(
                 unique_id_suffix="nguon_stt",
                 icon="mdi:microphone",
             ),
+            ViettelAISourceSensor(
+                config_entry=config_entry,
+                runtime=runtime,
+                operation=OP_ANPR,
+                name="Viettel AI Nguồn Biển số",
+                unique_id_suffix="nguon_bien_so",
+                icon="mdi:car-info",
+            ),
         ]
     )
 
 
 class ViettelAISourceSensor(SensorEntity):
-    """Sensor reporting which source handled the latest TTS/STT request."""
+    """Sensor reporting which source handled the latest TTS/STT/ANPR request."""
 
     _attr_has_entity_name = False
     _attr_should_poll = False
@@ -81,16 +90,19 @@ class ViettelAISourceSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Return routing mode, sanitized latest errors, cooldown, and sources."""
-        errors = self._runtime.router.last_errors(self._operation)
+        """Return routing mode, active key label, resting keys, and sanitized errors."""
+        router = self._runtime.router
+        errors = router.last_errors(self._operation)
         return {
-            "che_do": self._runtime.router.mode,
+            "che_do": router.mode,
+            "khoa_gan_nhat": router.last_key_label(self._operation),
+            "so_khoa_dang_nghi": router.resting_key_count(self._operation),
+            "khoa_dang_nghi": router.resting_key_labels(self._operation),
+            "loi_theo_khoa": router.last_errors_by_label(self._operation),
             "loi_trai_nghiem": errors.get(SOURCE_TRAI_NGHIEM),
             "loi_model_hub": errors.get(SOURCE_MODEL_HUB),
-            "trai_nghiem_dang_nghi": self._runtime.router.is_trial_in_cooldown(
-                self._operation
-            ),
-            "nguon_kha_dung": self._runtime.router.available_sources,
+            "trai_nghiem_dang_nghi": router.is_trial_in_cooldown(self._operation),
+            "nguon_kha_dung": router.available_sources,
         }
 
     async def async_added_to_hass(self) -> None:

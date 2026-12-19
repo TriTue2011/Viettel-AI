@@ -27,18 +27,29 @@ from .const import (
     ATTR_CAMERA_ENTITY_ID,
     ATTR_ENTRY_ID,
     ATTR_IMAGE_PATH,
+    CONF_MODEL_HUB_API_KEY,
+    CONF_MODEL_HUB_KEYS,
+    CONF_SOURCE_MODE,
+    CONF_TOKEN,
+    CONF_TRAI_NGHIEM_KEYS,
+    CONFIG_ENTRY_VERSION,
     DEFAULT_VOICES,
     DOMAIN,
     EVENT_PLATE_DETECTED,
     PLATFORMS,
     SERVICE_DETECT_PLATE,
     SIGNAL_SOURCE_UPDATE_FMT,
+    SOURCE_MODEL_HUB,
+    SOURCE_TRAI_NGHIEM,
 )
 from .providers import (
+    KeyedSource,
     ModelHubSource,
     SourceRouter,
     TraiNghiemSource,
-    get_effective_config,
+    assign_effective_labels,
+    get_all_entry_secrets,
+    get_effective_keys_and_mode,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -111,7 +122,7 @@ def _find_anpr_runtime(
     hass: HomeAssistant,
     entry_id: str,
 ) -> tuple[str, ViettelAIRuntimeData]:
-    """Find a loaded runtime entry that has a Trải nghiệm client for ANPR."""
+    """Find a loaded runtime entry that has enabled Trải nghiệm keys for ANPR."""
     entries: dict[str, ViettelAIRuntimeData] = hass.data.get(DOMAIN, {})
     if entry_id:
         runtime = entries.get(entry_id)
@@ -119,14 +130,14 @@ def _find_anpr_runtime(
             raise HomeAssistantError(
                 f"Không tìm thấy cấu hình Viettel AI với entry_id={entry_id!r}"
             )
-        if runtime.trai_nghiem_client is None:
+        if not runtime.router.has_anpr_keys:
             raise HomeAssistantError(
                 "Nhận dạng biển số yêu cầu token gói Trải nghiệm (Viettel AI)"
             )
         return (entry_id, runtime)
 
     for candidate_id, runtime in entries.items():
-        if runtime.trai_nghiem_client is not None:
+        if runtime.router.has_anpr_keys:
             return (candidate_id, runtime)
 
     raise HomeAssistantError(
@@ -135,12 +146,11 @@ def _find_anpr_runtime(
 
 
 def _get_entry_secrets(hass: HomeAssistant, entry_id: str) -> tuple[str, ...]:
-    """Return non-empty configured secrets for a config entry."""
+    """Return all configured secrets for a config entry for redaction."""
     entry = hass.config_entries.async_get_entry(entry_id)
     if entry is None:
         return ()
-    trial_token, model_hub_key, _ = get_effective_config(entry)
-    return tuple(s for s in (trial_token, model_hub_key) if s)
+    return get_all_entry_secrets(entry)
 
 
 def _register_detect_plate_service(hass: HomeAssistant) -> None:
@@ -164,8 +174,6 @@ def _register_detect_plate_service(hass: HomeAssistant) -> None:
             )
 
         runtime_entry_id, runtime = _find_anpr_runtime(hass, entry_id)
-        trial_client = runtime.trai_nghiem_client
-        assert trial_client is not None
         secrets = _get_entry_secrets(hass, runtime_entry_id)
 
         if camera_entity_id:
@@ -219,7 +227,7 @@ def _register_detect_plate_service(hass: HomeAssistant) -> None:
             filename = os.path.basename(resolved) or "plate.jpg"
 
         try:
-            result = await trial_client.async_detect_plate(
+            result = await runtime.router.detect_plate(
                 image_bytes,
                 filename=filename,
                 content_type=content_type,
@@ -259,17 +267,98 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
+    """Migrate a Viettel AI config entry to the latest schema version."""
+    old_version = config_entry.version
+    if old_version > CONFIG_ENTRY_VERSION:
+        _LOGGER.error(
+            "Không hỗ trợ hạ cấp cấu hình Viettel AI từ phiên bản %s về %s",
+            old_version,
+            CONFIG_ENTRY_VERSION,
+        )
+        return False
+
+    if old_version == CONFIG_ENTRY_VERSION:
+        return True
+
+    trial_keys, mh_keys, mode = get_effective_keys_and_mode(config_entry)
+
+    new_data = dict(config_entry.data or {})
+    new_data.pop(CONF_TOKEN, None)
+    new_data.pop(CONF_MODEL_HUB_API_KEY, None)
+    new_data.pop(CONF_SOURCE_MODE, None)
+    new_data[CONF_TRAI_NGHIEM_KEYS] = [k.to_dict() for k in trial_keys]
+    new_data[CONF_MODEL_HUB_KEYS] = [k.to_dict() for k in mh_keys]
+
+    new_options = dict(config_entry.options or {})
+    new_options.pop(CONF_TOKEN, None)
+    new_options.pop(CONF_MODEL_HUB_API_KEY, None)
+    new_options[CONF_SOURCE_MODE] = mode
+
+    try:
+        hass.config_entries.async_update_entry(
+            config_entry,
+            data=new_data,
+            options=new_options,
+            version=CONFIG_ENTRY_VERSION,
+        )
+    except TypeError:
+        config_entry.version = CONFIG_ENTRY_VERSION
+        hass.config_entries.async_update_entry(
+            config_entry,
+            data=new_data,
+            options=new_options,
+        )
+
+    _LOGGER.info(
+        "Đã di trú cấu hình Viettel AI từ phiên bản %s lên %s "
+        "(Trải nghiệm: %d khoá, Model Hub: %d khoá)",
+        old_version,
+        CONFIG_ENTRY_VERSION,
+        len(trial_keys),
+        len(mh_keys),
+    )
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Viettel AI from a config entry."""
-    trial_token, model_hub_key, source_mode = get_effective_config(entry)
+    trial_keys, mh_keys, source_mode = get_effective_keys_and_mode(entry)
+    secrets = get_all_entry_secrets(entry)
+    labels = assign_effective_labels([*trial_keys, *mh_keys])
     session = async_get_clientsession(hass)
 
-    trial_client = ViettelAIClient(session, trial_token) if trial_token else None
-    trial_source = TraiNghiemSource(trial_client) if trial_client else None
-    model_hub_client = (
-        ModelHubClient(session, model_hub_key) if model_hub_key else None
-    )
-    model_hub_source = ModelHubSource(model_hub_client) if model_hub_client else None
+    trial_sources: list[KeyedSource] = []
+    trial_client: ViettelAIClient | None = None
+    for key_cfg in trial_keys:
+        client = ViettelAIClient(session, key_cfg.key)
+        trial_sources.append(
+            KeyedSource(
+                key_id=key_cfg.key_id,
+                group=SOURCE_TRAI_NGHIEM,
+                label=labels[key_cfg.key_id],
+                source=TraiNghiemSource(client),
+                enabled=key_cfg.enabled,
+            )
+        )
+        if key_cfg.enabled and trial_client is None:
+            trial_client = client
+
+    mh_sources: list[KeyedSource] = []
+    model_hub_client: ModelHubClient | None = None
+    for key_cfg in mh_keys:
+        client = ModelHubClient(session, key_cfg.key)
+        mh_sources.append(
+            KeyedSource(
+                key_id=key_cfg.key_id,
+                group=SOURCE_MODEL_HUB,
+                label=labels[key_cfg.key_id],
+                source=ModelHubSource(client),
+                enabled=key_cfg.enabled,
+            )
+        )
+        if key_cfg.enabled and model_hub_client is None:
+            model_hub_client = client
 
     voices = (
         await trial_client.async_get_voices()
@@ -279,9 +368,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     signal = SIGNAL_SOURCE_UPDATE_FMT.format(entry_id=entry.entry_id)
     router = SourceRouter(
         mode=source_mode,
-        trai_nghiem=trial_source,
-        model_hub=model_hub_source,
-        secrets=(trial_token, model_hub_key),
+        trai_nghiem_sources=trial_sources,
+        model_hub_sources=mh_sources,
+        secrets=secrets,
         on_state_change=lambda: async_dispatcher_send(hass, signal),
     )
 
