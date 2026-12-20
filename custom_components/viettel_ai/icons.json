@@ -1,0 +1,47 @@
+{
+  "entity": {
+    "tts": {
+      "tts": {
+        "default": "mdi:account-voice"
+      }
+    },
+    "stt": {
+      "stt": {
+        "default": "mdi:microphone"
+      }
+    },
+    "sensor": {
+      "nguon_tts": {
+        "default": "mdi:account-voice"
+      },
+      "nguon_stt": {
+        "default": "mdi:microphone"
+      },
+      "nguon_bien_so": {
+        "default": "mdi:car-info"
+      },
+      "nguon_ocr": {
+        "default": "mdi:text-recognition"
+      },
+      "so_khoa_dang_nghi": {
+        "default": "mdi:timer-sand"
+      },
+      "loi_gan_nhat": {
+        "default": "mdi:alert-circle-outline"
+      }
+    },
+    "button": {
+      "kiem_tra_khoa": {
+        "default": "mdi:shield-check"
+      }
+    }
+  },
+  "services": {
+    "nhan_dang_bien_so": {
+      "service": "mdi:car-info"
+    },
+    "doc_chu_tu_anh": {
+      "service": "mdi:text-recognition"
+    }
+  }
+}

@@ -365,7 +365,7 @@ async def test_service_registration_and_unload_multiple_entries(
     assert await integration.async_unload_entry(hass, entry2) is True
     assert hass.services.has_service(DOMAIN, SERVICE_DETECT_PLATE) is False
     hass.config_entries.async_forward_entry_setups.assert_any_await(
-        entry1, [Platform.TTS, Platform.STT, Platform.SENSOR]
+        entry1, [Platform.TTS, Platform.STT, Platform.SENSOR, Platform.BUTTON]
     )
 
 
@@ -654,6 +654,8 @@ async def test_service_anpr_v2_multi_token_failover_same_call(
             return web.json_response(fake_viettel_server.anpr_response_payload, status=200)
         return web.json_response({"code": 401, "vi_message": "Unexpected token"}, status=401)
 
+    fake_viettel_server.valid_tokens = {ANPR_TOKEN_1, ANPR_TOKEN_2}
+    fake_viettel_server.valid_model_hub_keys = {ANPR_HUB_KEY_1}
     fake_viettel_server.anpr_handler = _anpr_handler
 
     entry = _make_v2_multi_key_entry()
@@ -746,6 +748,8 @@ async def test_service_anpr_v2_all_trial_tokens_fail_raises_summary_no_leak(
             status=status,
         )
 
+    fake_viettel_server.valid_tokens = {ANPR_TOKEN_1, ANPR_TOKEN_2}
+    fake_viettel_server.valid_model_hub_keys = {ANPR_HUB_KEY_1}
     fake_viettel_server.anpr_handler = _anpr_all_fail
 
     entry = _make_v2_multi_key_entry()
@@ -789,3 +793,74 @@ async def test_service_anpr_v2_all_trial_tokens_fail_raises_summary_no_leak(
     _assert_no_secrets(err_text, *all_secrets)
     _assert_no_secrets(caplog.text, *all_secrets)
     assert "Bearer ***" in err_text
+
+
+@pytest.mark.asyncio
+async def test_service_blocks_toctou_parent_dir_symlink_swap(
+    monkeypatch, fake_viettel_server, client_session, tmp_path
+):
+    allowed_dir = tmp_path / "allowed"
+    sub_dir = allowed_dir / "sub"
+    sub_orig = allowed_dir / "sub_orig"
+    outside_dir = tmp_path / "outside"
+    sub_dir.mkdir(parents=True)
+    outside_dir.mkdir()
+
+    allowed_file = sub_dir / "pic.jpg"
+    allowed_file.write_bytes(FAKE_JPEG_BYTES)
+    secret_bytes = b"OUTSIDE_SECRET_IMAGE_BYTES"
+    outside_file = outside_dir / "pic.jpg"
+    outside_file.write_bytes(secret_bytes)
+
+    entry = _make_trial_entry()
+    hass = FakeHass([entry], allowed_paths=[str(allowed_dir)])
+    _patch_clients(monkeypatch, client_session, fake_viettel_server)
+    assert await integration.async_setup_entry(hass, entry) is True
+    fake_viettel_server.requests.clear()
+
+    sent_calls: list[dict[str, object]] = []
+    real_post = client_session.post
+
+    def _spy_post(url, *args, **kwargs):
+        sent_calls.append(dict(kwargs))
+        return real_post(url, *args, **kwargs)
+
+    monkeypatch.setattr(client_session, "post", _spy_post)
+
+    target_norm = os.path.normpath(str(allowed_file))
+    target_real = os.path.normpath(os.path.realpath(str(allowed_file)))
+    real_os_open = os.open
+    swapped = {"done": False}
+
+    def _swapping_open(path, flags, *args, **kwargs):
+        if not swapped["done"]:
+            try:
+                path_str = os.fspath(path)
+            except TypeError:
+                path_str = None
+            if isinstance(path_str, bytes):
+                path_str = os.fsdecode(path_str)
+            if isinstance(path_str, str):
+                norm = os.path.normpath(path_str)
+                if norm in (target_norm, target_real):
+                    swapped["done"] = True
+                    os.rename(sub_dir, sub_orig)
+                    os.symlink(outside_dir, sub_dir)
+        return real_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _swapping_open)
+
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            DOMAIN,
+            SERVICE_DETECT_PLATE,
+            {ATTR_IMAGE_PATH: str(allowed_file)},
+            blocking=True,
+            return_response=True,
+        )
+
+    assert swapped["done"] is True
+    assert fake_viettel_server.requests == []
+    assert sent_calls == []
+    assert hass.bus.events == []
+    assert secret_bytes.decode("ascii") not in repr(sent_calls)

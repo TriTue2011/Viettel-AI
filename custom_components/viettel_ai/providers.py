@@ -4,6 +4,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import logging
 import math
@@ -14,6 +15,7 @@ from homeassistant.config_entries import ConfigEntry
 
 from .api import (
     ModelHubClient,
+    OCRResult,
     PlateDetectionResult,
     ViettelAIAPIError,
     ViettelAIAuthError,
@@ -40,6 +42,7 @@ from .const import (
     DEFAULT_WITHOUT_FILTER,
     MAX_TRANSIENT_COOLDOWN_SECONDS,
     OP_ANPR,
+    OP_OCR,
     OP_STT,
     OP_TTS,
     RATE_LIMIT_COOLDOWN_SECONDS,
@@ -53,7 +56,7 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
-_ALL_OPERATIONS: tuple[str, ...] = (OP_TTS, OP_STT, OP_ANPR)
+_ALL_OPERATIONS: tuple[str, ...] = (OP_TTS, OP_STT, OP_ANPR, OP_OCR)
 _GROUP_DISPLAY_NAMES: dict[str, str] = {
     SOURCE_TRAI_NGHIEM: "Trải nghiệm",
     SOURCE_MODEL_HUB: "Model Hub",
@@ -354,6 +357,11 @@ class ViettelAISource(ABC):
 
     name: str
 
+    @property
+    def last_expiry(self) -> datetime | None:
+        """Return package expiry datetime when explicitly returned by the API."""
+        return None
+
     @abstractmethod
     async def tts(self, text: str, opts: TTSOptions) -> bytes:
         """Synthesize speech audio bytes from text."""
@@ -374,6 +382,10 @@ class TraiNghiemSource(ViettelAISource):
 
     def __init__(self, client: ViettelAIClient) -> None:
         self._client = client
+
+    @property
+    def last_expiry(self) -> datetime | None:
+        return getattr(self._client, "last_expiry", None)
 
     async def tts(self, text: str, opts: TTSOptions) -> bytes:
         return await self._client.async_synthesize(
@@ -411,6 +423,10 @@ class ModelHubSource(ViettelAISource):
     def __init__(self, client: ModelHubClient) -> None:
         self._client = client
 
+    @property
+    def last_expiry(self) -> datetime | None:
+        return getattr(self._client, "last_expiry", None)
+
     async def tts(self, text: str, opts: TTSOptions) -> bytes:
         return await self._client.async_synthesize(
             text=text,
@@ -421,6 +437,25 @@ class ModelHubSource(ViettelAISource):
 
     async def stt(self, wav: bytes, filename: str = "audio.wav") -> str:
         return await self._client.async_recognize(wav, filename=filename)
+
+    async def ocr_document(
+        self,
+        image_bytes: bytes,
+        model: str,
+        content_type: str = "image/jpeg",
+        *,
+        executor_job: Callable[..., Awaitable[Any]] | None = None,
+    ) -> OCRResult:
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "content_type": content_type,
+        }
+        if executor_job is not None:
+            kwargs["executor_job"] = executor_job
+        return await self._client.async_ocr_document(
+            image_bytes,
+            **kwargs,
+        )
 
     async def validate(self) -> None:
         await self._client.async_validate_api_key()
@@ -469,6 +504,7 @@ class SourceRouter:
         clock: Callable[[], float] = time.monotonic,
         secrets: Iterable[str] = (),
         on_state_change: Callable[[], None] | None = None,
+        on_auth_failure: Callable[[], None] | None = None,
     ) -> None:
         trial_list = _normalize_keyed_sources(
             trai_nghiem_sources, trai_nghiem, SOURCE_TRAI_NGHIEM
@@ -534,6 +570,7 @@ class SourceRouter:
         self._clock = clock
         self._secrets: tuple[str, ...] = secrets_tuple
         self._on_state_change = on_state_change
+        self._on_auth_failure = on_auth_failure
 
         self._last_source: dict[str, str | None] = {op: None for op in _ALL_OPERATIONS}
         self._last_key_label: dict[str, str | None] = {op: None for op in _ALL_OPERATIONS}
@@ -541,6 +578,14 @@ class SourceRouter:
             op: {item.key_id: None for item in self._all_sources}
             for op in _ALL_OPERATIONS
         }
+        self._last_key_error_is_auth: dict[str, bool] = {
+            item.key_id: False for item in self._all_sources
+        }
+        self._last_key_error_text: dict[str, str | None] = {
+            item.key_id: None for item in self._all_sources
+        }
+        self._last_overall_error: str | None = None
+        self._last_check_results: dict[str, dict[str, Any]] = {}
         self._cooldown_until: dict[str, dict[str, float]] = {
             item.key_id: {op: 0.0 for op in _ALL_OPERATIONS}
             for item in self._all_sources
@@ -567,9 +612,25 @@ class SourceRouter:
             item.enabled for item in self._group_sources[SOURCE_TRAI_NGHIEM]
         )
 
+    @property
+    def has_ocr_keys(self) -> bool:
+        """Return True if at least one enabled Model Hub key is configured for OCR."""
+        return any(
+            item.enabled for item in self._group_sources[SOURCE_MODEL_HUB]
+        )
+
+    @property
+    def last_check_results(self) -> dict[str, dict[str, Any]]:
+        """Return a sanitized copy of the latest check-all-keys results by label."""
+        return {
+            label: dict(info) for label, info in self._last_check_results.items()
+        }
+
     def _candidate_groups(self, operation: str) -> tuple[str, ...]:
         if operation == OP_ANPR:
             return (SOURCE_TRAI_NGHIEM,)
+        if operation == OP_OCR:
+            return (SOURCE_MODEL_HUB,)
         if self._mode == SOURCE_TRAI_NGHIEM:
             return (SOURCE_TRAI_NGHIEM,)
         if self._mode == SOURCE_MODEL_HUB:
@@ -646,6 +707,109 @@ class SourceRouter:
             for item in enabled_trial
         )
 
+    def enabled_key_count(self) -> int:
+        """Return the total number of enabled keys across all groups."""
+        return sum(1 for item in self._all_sources if item.enabled)
+
+    def all_resting_key_labels(self) -> list[str]:
+        """Return unique labels of enabled keys resting for at least one operation."""
+        now = self._clock()
+        labels: list[str] = []
+        for item in self._all_sources:
+            if not item.enabled:
+                continue
+            key_map = self._cooldown_until.get(item.key_id, {})
+            if any(now < until for until in key_map.values()):
+                labels.append(item.label)
+        return labels
+
+    def total_resting_key_count(self) -> int:
+        """Return the count of unique enabled keys currently resting."""
+        return len(self.all_resting_key_labels())
+
+    def resting_counts_by_operation(self) -> dict[str, int]:
+        """Return resting key count per operation."""
+        return {op: self.resting_key_count(op) for op in _ALL_OPERATIONS}
+
+    def next_cooldown_expiry_delay(self, operation: str | None = None) -> float | None:
+        """Return seconds until the earliest active cooldown expires, or None."""
+        now = self._clock()
+        earliest: float | None = None
+        if operation is None:
+            for item in self._all_sources:
+                if not item.enabled:
+                    continue
+                for until in self._cooldown_until.get(item.key_id, {}).values():
+                    if until > now and (earliest is None or until < earliest):
+                        earliest = until
+        else:
+            for item in self._candidate_sources(operation):
+                until = self._cooldown_until.get(item.key_id, {}).get(operation, 0.0)
+                if until > now and (earliest is None or until < earliest):
+                    earliest = until
+        if earliest is None:
+            return None
+        return max(0.0, earliest - now)
+
+    def latest_error_summary(self) -> str | None:
+        """Return the most recent sanitized error summary across all keys/ops."""
+        if self._last_overall_error is None:
+            return None
+        return self._sanitize(self._last_overall_error)
+
+    def all_last_errors_by_label(self) -> dict[str, str | None]:
+        """Return sanitized latest error per configured key label across all operations."""
+        result: dict[str, str | None] = {}
+        for item in self._all_sources:
+            err = self._last_key_error_text.get(item.key_id)
+            result[item.label] = self._sanitize(err) if err is not None else None
+        return result
+
+    def group_all_enabled_failed(self, group: str) -> bool:
+        """Return True if a group has enabled keys and all are currently resting."""
+        enabled = [
+            item for item in self._group_sources.get(group, []) if item.enabled
+        ]
+        if not enabled:
+            return False
+        now = self._clock()
+        ops = (
+            (OP_TTS, OP_STT, OP_ANPR)
+            if group == SOURCE_TRAI_NGHIEM
+            else (OP_TTS, OP_STT, OP_OCR)
+        )
+        return all(
+            any(
+                now < self._cooldown_until.get(item.key_id, {}).get(op, 0.0)
+                for op in ops
+            )
+            and self._last_key_error_text.get(item.key_id) is not None
+            for item in enabled
+        )
+
+    def all_enabled_auth_failed(self) -> bool:
+        """Return True if every enabled key across all groups failed authentication."""
+        enabled = [item for item in self._all_sources if item.enabled]
+        if not enabled:
+            return False
+        return all(
+            self._last_key_error_is_auth.get(item.key_id, False)
+            for item in enabled
+        )
+
+    def group_expiry(self, group: str) -> datetime | None:
+        """Return the earliest explicit expiry datetime reported by any key in group."""
+        expiries: list[datetime] = []
+        for item in self._group_sources.get(group, []):
+            if not item.enabled:
+                continue
+            exp = getattr(item.source, "last_expiry", None)
+            if isinstance(exp, datetime):
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                expiries.append(exp.astimezone(timezone.utc))
+        return min(expiries) if expiries else None
+
     def _sanitize(self, message: str) -> str:
         return sanitize_secrets(message, self._secrets)
 
@@ -668,13 +832,22 @@ class SourceRouter:
         for op in operations:
             key_map[op] = max(key_map.get(op, 0.0), until)
 
+    def _clear_key_cooldown(
+        self, key_id: str, operations: Iterable[str] = _ALL_OPERATIONS
+    ) -> None:
+        key_map = self._cooldown_until.setdefault(
+            key_id, {op: 0.0 for op in _ALL_OPERATIONS}
+        )
+        for op in operations:
+            key_map[op] = 0.0
+
     def _record_success(self, operation: str, item: KeyedSource) -> None:
         self._last_source[operation] = item.group
         self._last_key_label[operation] = item.label
-        key_map = self._cooldown_until.setdefault(
-            item.key_id, {op: 0.0 for op in _ALL_OPERATIONS}
-        )
-        key_map[operation] = 0.0
+        self._last_key_errors.setdefault(operation, {})[item.key_id] = None
+        self._last_key_error_is_auth[item.key_id] = False
+        self._last_key_error_text[item.key_id] = None
+        self._clear_key_cooldown(item.key_id, (operation,))
         self._notify()
 
     def _record_error(
@@ -683,12 +856,81 @@ class SourceRouter:
         item: KeyedSource,
         err: BaseException,
         *,
+        is_auth: bool = False,
         notify: bool = True,
     ) -> str:
         safe_msg = self._sanitize(str(err))
         self._last_key_errors.setdefault(operation, {})[item.key_id] = safe_msg
+        self._last_key_error_is_auth[item.key_id] = is_auth
+        self._last_key_error_text[item.key_id] = safe_msg
+        self._last_overall_error = f"{item.label}: {safe_msg}"
         if notify:
             self._notify()
+        return safe_msg
+
+    def _apply_error_cooldown(
+        self,
+        item: KeyedSource,
+        operation: str,
+        err: ViettelAIError,
+        *,
+        all_ops_on_auth: bool = True,
+    ) -> str:
+        """Record error and apply the corresponding cooldown policy."""
+        is_auth = isinstance(err, ViettelAIAuthError)
+        safe_msg = self._record_error(operation, item, err, is_auth=is_auth, notify=False)
+        if is_auth:
+            target_ops = _ALL_OPERATIONS if all_ops_on_auth else (operation,)
+            self._set_cooldown(item.key_id, target_ops, self._cooldown_seconds)
+            _LOGGER.warning(
+                "Khoá %s lỗi xác thực/quyền (%s); tạm nghỉ %.0f giây và thử khoá kế tiếp",
+                item.label,
+                safe_msg,
+                self._cooldown_seconds,
+            )
+        elif isinstance(err, ViettelAIQuotaError):
+            if err.is_rate_limit:
+                if (
+                    err.retry_after is not None
+                    and math.isfinite(err.retry_after)
+                    and err.retry_after > 0
+                ):
+                    wait_seconds = min(err.retry_after, self._cooldown_seconds)
+                else:
+                    wait_seconds = self._rate_limit_cooldown_seconds
+                self._set_cooldown(item.key_id, (operation,), wait_seconds)
+                _LOGGER.warning(
+                    "Khoá %s (%s) bị giới hạn 429 (%s); tạm nghỉ %.0f giây và thử khoá kế tiếp",
+                    item.label,
+                    operation,
+                    safe_msg,
+                    wait_seconds,
+                )
+            else:
+                target_ops = (
+                    _ALL_OPERATIONS
+                    if _is_expiry_error_message(safe_msg)
+                    else (operation,)
+                )
+                self._set_cooldown(item.key_id, target_ops, self._cooldown_seconds)
+                _LOGGER.warning(
+                    "Khoá %s (%s) hết hạn mức/hết hạn (%s); tạm nghỉ %.0f giây và thử khoá kế tiếp",
+                    item.label,
+                    operation,
+                    safe_msg,
+                    self._cooldown_seconds,
+                )
+        elif isinstance(err, (ViettelAIConnectionError, ViettelAIAPIError)):
+            if self._transient_cooldown_seconds > 0:
+                self._set_cooldown(
+                    item.key_id, (operation,), self._transient_cooldown_seconds
+                )
+            _LOGGER.warning(
+                "Khoá %s (%s) gặp lỗi tạm thời (%s); thử khoá kế tiếp",
+                item.label,
+                operation,
+                safe_msg,
+            )
         return safe_msg
 
     async def tts(self, text: str, opts: TTSOptions) -> bytes:
@@ -718,6 +960,118 @@ class SourceRouter:
 
         return await self._execute(OP_ANPR, _call)
 
+    async def ocr_image(
+        self,
+        image_bytes: bytes,
+        *,
+        doc_model: str,
+        content_type: str = "image/jpeg",
+        executor_job: Callable[..., Awaitable[Any]] | None = None,
+    ) -> OCRResult:
+        """Run document OCR (/ocr) across enabled Model Hub keys with failover."""
+        if not isinstance(doc_model, str) or not doc_model.strip():
+            raise ViettelAIError("Thiếu loại giấy tờ OCR hợp lệ")
+
+        async def _call(src: ViettelAISource) -> OCRResult:
+            if not isinstance(src, ModelHubSource):
+                raise ViettelAIError(
+                    "Đọc chữ từ ảnh (OCR) yêu cầu API key Model Hub (Viettel AI)"
+                )
+            kwargs: dict[str, Any] = {
+                "model": doc_model,
+                "content_type": content_type,
+            }
+            if executor_job is not None:
+                kwargs["executor_job"] = executor_job
+            return await src.ocr_document(image_bytes, **kwargs)
+
+        return await self._execute(OP_OCR, _call)
+
+    async def async_validate_for_setup(self) -> str:
+        """Validate keys in priority order, stopping at the first healthy key.
+
+        Returns one of: 'ok', 'no_keys', 'auth_failed', 'cannot_connect', 'quota_failed', 'api_failed'.
+        """
+        candidates = self._candidate_sources(OP_TTS)
+        using_fallback = False
+        if not candidates:
+            enabled_any = [item for item in self._all_sources if item.enabled]
+            candidates = enabled_any
+            using_fallback = True
+        if not candidates:
+            return "no_keys"
+
+        errors: list[ViettelAIError] = []
+        for item in candidates:
+            try:
+                await item.source.validate()
+            except ViettelAIError as err:
+                self._apply_error_cooldown(item, OP_TTS, err)
+                errors.append(err)
+                self._notify()
+                continue
+            self._clear_key_cooldown(item.key_id, _ALL_OPERATIONS)
+            if using_fallback:
+                self._last_key_error_is_auth[item.key_id] = False
+                self._last_key_error_text[item.key_id] = None
+                self._notify()
+            else:
+                self._record_success(OP_TTS, item)
+            return "ok"
+
+        if errors and all(isinstance(e, ViettelAIAuthError) for e in errors):
+            return "auth_failed"
+        if errors and all(isinstance(e, ViettelAIConnectionError) for e in errors):
+            return "cannot_connect"
+        if errors and all(isinstance(e, ViettelAIQuotaError) for e in errors):
+            return "quota_failed"
+        return "api_failed"
+
+    async def async_check_all_keys(self) -> dict[str, dict[str, Any]]:
+        """Validate every enabled key across all groups and update cooldown/errors."""
+        enabled = [item for item in self._all_sources if item.enabled]
+        results: dict[str, dict[str, Any]] = {}
+        auth_failures = 0
+
+        for item in enabled:
+            try:
+                await item.source.validate()
+            except ViettelAIError as err:
+                safe_msg = self._apply_error_cooldown(item, OP_TTS, err)
+                if isinstance(err, ViettelAIAuthError):
+                    auth_failures += 1
+                    status = "auth_error"
+                elif isinstance(err, ViettelAIQuotaError):
+                    status = "quota_error"
+                elif isinstance(err, ViettelAIConnectionError):
+                    status = "connection_error"
+                else:
+                    status = "error"
+                results[item.label] = {
+                    "ok": False,
+                    "group": item.group,
+                    "status": status,
+                    "error": safe_msg,
+                }
+            else:
+                self._clear_key_cooldown(item.key_id, _ALL_OPERATIONS)
+                self._last_key_error_is_auth[item.key_id] = False
+                self._last_key_error_text[item.key_id] = None
+                for op in _ALL_OPERATIONS:
+                    self._last_key_errors.setdefault(op, {})[item.key_id] = None
+                results[item.label] = {
+                    "ok": True,
+                    "group": item.group,
+                    "status": "ok",
+                    "error": None,
+                }
+
+        self._last_check_results = results
+        self._notify()
+        if enabled and auth_failures == len(enabled) and self._on_auth_failure is not None:
+            self._on_auth_failure()
+        return self.last_check_results
+
     async def _execute(
         self,
         operation: str,
@@ -728,6 +1082,10 @@ class SourceRouter:
             if operation == OP_ANPR:
                 raise ViettelAIError(
                     "Nhận dạng biển số yêu cầu token gói Trải nghiệm (Viettel AI)"
+                )
+            if operation == OP_OCR:
+                raise ViettelAIError(
+                    "Đọc chữ từ ảnh (OCR) yêu cầu API key Model Hub (Viettel AI)"
                 )
             raise ViettelAIError("Chưa cấu hình nguồn Viettel AI nào")
 
@@ -753,68 +1111,20 @@ class SourceRouter:
             try:
                 result = await fn(item.source)
             except ViettelAIAuthError as err:
-                safe_msg = self._record_error(operation, item, err, notify=False)
-                self._set_cooldown(item.key_id, _ALL_OPERATIONS, self._cooldown_seconds)
+                safe_msg = self._apply_error_cooldown(item, operation, err)
                 self._notify()
-                _LOGGER.warning(
-                    "Khoá %s lỗi xác thực/quyền (%s); tạm nghỉ %.0f giây và thử khoá kế tiếp",
-                    item.label,
-                    safe_msg,
-                    self._cooldown_seconds,
-                )
                 failures.append((item.label, safe_msg))
                 last_exc = err
                 continue
             except ViettelAIQuotaError as err:
-                safe_msg = self._record_error(operation, item, err, notify=False)
-                if err.is_rate_limit:
-                    if (
-                        err.retry_after is not None
-                        and math.isfinite(err.retry_after)
-                        and err.retry_after > 0
-                    ):
-                        wait_seconds = min(err.retry_after, self._cooldown_seconds)
-                    else:
-                        wait_seconds = self._rate_limit_cooldown_seconds
-                    self._set_cooldown(item.key_id, (operation,), wait_seconds)
-                    _LOGGER.warning(
-                        "Khoá %s (%s) bị giới hạn 429 (%s); tạm nghỉ %.0f giây và thử khoá kế tiếp",
-                        item.label,
-                        operation,
-                        safe_msg,
-                        wait_seconds,
-                    )
-                else:
-                    target_ops = (
-                        _ALL_OPERATIONS
-                        if _is_expiry_error_message(safe_msg)
-                        else (operation,)
-                    )
-                    self._set_cooldown(item.key_id, target_ops, self._cooldown_seconds)
-                    _LOGGER.warning(
-                        "Khoá %s (%s) hết hạn mức/hết hạn (%s); tạm nghỉ %.0f giây và thử khoá kế tiếp",
-                        item.label,
-                        operation,
-                        safe_msg,
-                        self._cooldown_seconds,
-                    )
+                safe_msg = self._apply_error_cooldown(item, operation, err)
                 self._notify()
                 failures.append((item.label, safe_msg))
                 last_exc = err
                 continue
             except (ViettelAIConnectionError, ViettelAIAPIError) as err:
-                safe_msg = self._record_error(operation, item, err, notify=False)
-                if self._transient_cooldown_seconds > 0:
-                    self._set_cooldown(
-                        item.key_id, (operation,), self._transient_cooldown_seconds
-                    )
+                safe_msg = self._apply_error_cooldown(item, operation, err)
                 self._notify()
-                _LOGGER.warning(
-                    "Khoá %s (%s) gặp lỗi tạm thời (%s); thử khoá kế tiếp",
-                    item.label,
-                    operation,
-                    safe_msg,
-                )
                 failures.append((item.label, safe_msg))
                 last_exc = err
                 continue
@@ -829,6 +1139,9 @@ class SourceRouter:
 
         detail = "; ".join(f"{label}: {reason}" for label, reason in failures)
         summary = self._sanitize(f"Mọi khoá đều lỗi: {detail}")
+        self._last_overall_error = summary
+        if self.all_enabled_auth_failed() and self._on_auth_failure is not None:
+            self._on_auth_failure()
         if last_exc is not None and type(last_exc) is not ViettelAIError:
             raise type(last_exc)(
                 summary,

@@ -8,7 +8,7 @@
           "key_type": "Loại khoá"
         },
         "data_description": {
-          "key_type": "Chọn thêm token gói Trải nghiệm (hỗ trợ TTS, STT, ANPR) hoặc API key Model Hub (chuẩn OpenAI cho TTS/STT)."
+          "key_type": "Chọn thêm token gói Trải nghiệm (hỗ trợ TTS, STT, ANPR) hoặc API key Model Hub (chuẩn OpenAI cho TTS/STT/OCR)."
         }
       },
       "add_key": {
@@ -34,6 +34,36 @@
           "add_another": "Bật tuỳ chọn này để quay lại và thêm một token Trải nghiệm hoặc API key Model Hub khác.",
           "source_mode": "Chọn 'trai_nghiem_truoc' (ưu tiên gói Trải nghiệm, tự chuyển sang Model Hub khi lỗi), 'trai_nghiem' (chỉ gói Trải nghiệm) hoặc 'model_hub' (chỉ Model Hub)."
         }
+      },
+      "reauth_confirm": {
+        "title": "Xác thực lại Viettel AI",
+        "description": "Toàn bộ khoá đã cấu hình đều bị từ chối xác thực (401/403). Nhập token hoặc API key hợp lệ để khôi phục tích hợp.\n\nDanh sách khoá hiện tại:\n{keys_summary}",
+        "data": {
+          "key_type": "Loại khoá",
+          "key": "Token / API key",
+          "label": "Nhãn (tuỳ chọn)"
+        },
+        "data_description": {
+          "key_type": "Chọn loại khoá bạn muốn cập nhật hoặc thay thế.",
+          "key": "Dán token hoặc API key Viettel AI hợp lệ. Ký tự được ẩn khi nhập và không bao giờ ghi ra log hay tệp chẩn đoán.",
+          "label": "Tên gợi nhớ để phân biệt khoá này (ví dụ: \"acc vợ\", \"acc 2\")."
+        }
+      },
+      "reconfigure": {
+        "title": "Cấu hình lại Viettel AI",
+        "description": "Cập nhật chế độ chọn nguồn hoặc thêm khoá Viettel AI thay thế mà không cần xoá tích hợp.\n\nDanh sách khoá hiện tại:\n{keys_summary}",
+        "data": {
+          "source_mode": "Chế độ chọn nguồn",
+          "key_type": "Loại khoá",
+          "key": "Token / API key (tuỳ chọn)",
+          "label": "Nhãn (tuỳ chọn)"
+        },
+        "data_description": {
+          "source_mode": "Chọn 'trai_nghiem_truoc' (ưu tiên gói Trải nghiệm, tự chuyển sang Model Hub khi lỗi), 'trai_nghiem' (chỉ gói Trải nghiệm) hoặc 'model_hub' (chỉ Model Hub).",
+          "key_type": "Chọn loại khoá cần thêm hoặc thay thế nếu nhập khoá bên dưới.",
+          "key": "Để trống để giữ nguyên các khoá hiện có, hoặc dán token / API key mới.",
+          "label": "Tên gợi nhớ để phân biệt khoá."
+        }
       }
     },
     "error": {
@@ -47,7 +77,10 @@
       "unknown": "Đã xảy ra lỗi không xác định. Vui lòng thử lại sau."
     },
     "abort": {
-      "already_configured": "Viettel AI đã được cấu hình rồi."
+      "already_configured": "Viettel AI đã được cấu hình rồi.",
+      "reauth_successful": "Xác thực lại thành công.",
+      "reconfigure_successful": "Cấu hình lại thành công.",
+      "unknown": "Đã xảy ra lỗi không xác định."
     }
   },
   "options": {
@@ -150,6 +183,95 @@
       "no_api_key": "Vui lòng giữ lại ít nhất một token gói Trải nghiệm hoặc API key Model Hub.",
       "source_not_configured": "Chế độ nguồn đã chọn yêu cầu ít nhất một khoá thuộc nhóm tương ứng.",
       "unknown": "Đã xảy ra lỗi không xác định. Vui lòng thử lại sau."
+    }
+  },
+  "entity": {
+    "tts": {
+      "tts": {
+        "name": "Giọng đọc TTS"
+      }
+    },
+    "stt": {
+      "stt": {
+        "name": "Nhận dạng giọng nói STT"
+      }
+    },
+    "sensor": {
+      "nguon_tts": {
+        "name": "Nguồn TTS"
+      },
+      "nguon_stt": {
+        "name": "Nguồn STT"
+      },
+      "nguon_bien_so": {
+        "name": "Nguồn biển số"
+      },
+      "nguon_ocr": {
+        "name": "Nguồn OCR"
+      },
+      "so_khoa_dang_nghi": {
+        "name": "Số khoá đang nghỉ"
+      },
+      "loi_gan_nhat": {
+        "name": "Lỗi gần nhất"
+      }
+    },
+    "button": {
+      "kiem_tra_khoa": {
+        "name": "Kiểm tra khoá"
+      }
+    }
+  },
+  "services": {
+    "nhan_dang_bien_so": {
+      "name": "Nhận dạng biển số xe",
+      "description": "Nhận dạng biển số xe từ ảnh chụp camera hoặc tệp ảnh trong thư mục được Home Assistant cho phép bằng Viettel AI ANPR (yêu cầu token gói Trải nghiệm). Chỉ định chính xác một trong hai tham số camera_entity_id hoặc duong_dan_anh.",
+      "fields": {
+        "camera_entity_id": {
+          "name": "Thực thể camera",
+          "description": "Mã thực thể camera để chụp ảnh gửi nhận dạng biển số (không dùng đồng thời với duong_dan_anh)."
+        },
+        "duong_dan_anh": {
+          "name": "Đường dẫn ảnh",
+          "description": "Đường dẫn tới tệp ảnh biển số nằm trong thư mục được Home Assistant cho phép (allowlist_external_dirs). Không dùng đồng thời với camera_entity_id."
+        },
+        "entry_id": {
+          "name": "Mã cấu hình (Entry ID)",
+          "description": "Tùy chọn chọn một cấu hình Viettel AI cụ thể khi có nhiều entry. Nếu để trống, tích hợp tự dùng entry đầu tiên có token gói Trải nghiệm."
+        }
+      }
+    },
+    "doc_chu_tu_anh": {
+      "name": "Đọc chữ từ giấy tờ (OCR)",
+      "description": "Đọc văn bản dạng markdown từ ảnh giấy tờ (chụp camera hoặc tệp ảnh trong thư mục được Home Assistant cho phép) bằng Viettel AI Model Hub /ocr (yêu cầu API key Model Hub). Chỉ dùng một trong hai tham số camera_entity_id hoặc duong_dan_anh. Giới hạn 8 MiB (tự thu nhỏ nếu có Pillow), timeout 60 giây.",
+      "fields": {
+        "camera_entity_id": {
+          "name": "Thực thể camera",
+          "description": "Mã thực thể camera để chụp ảnh gửi OCR (chỉ dùng một trong hai tham số: camera_entity_id hoặc duong_dan_anh)."
+        },
+        "duong_dan_anh": {
+          "name": "Đường dẫn ảnh",
+          "description": "Đường dẫn tới tệp ảnh nằm trong thư mục được Home Assistant cho phép (allowlist_external_dirs). Chỉ dùng một trong hai tham số: camera_entity_id hoặc duong_dan_anh."
+        },
+        "kieu": {
+          "name": "Kiểu tài liệu",
+          "description": "Chọn loại giấy tờ hỗ trợ (dang_kiem, dang_ky_xe, cccd, ho_chieu, giay_phep_lai_xe, hoa_don — dùng /ocr, trả về {trang: [markdown...]}). Mặc định là dang_kiem."
+        },
+        "entry_id": {
+          "name": "Mã cấu hình (Entry ID)",
+          "description": "Tùy chọn chọn một cấu hình Viettel AI cụ thể khi có nhiều entry. Nếu để trống, tích hợp tự dùng entry đầu tiên có API key Model Hub."
+        }
+      }
+    }
+  },
+  "issues": {
+    "all_keys_failed": {
+      "title": "Toàn bộ khoá {group_name} đều lỗi",
+      "description": "Tất cả khoá đang bật trong nhóm {group_name} của {entry_title} đều lỗi hoặc đang tạm nghỉ. Hãy kiểm tra hạn mức, ngày hết hạn hoặc xác thực lại khoá trong cài đặt Viettel AI."
+    },
+    "package_expiring": {
+      "title": "Gói {group_name} sắp hết hạn",
+      "description": "API Viettel AI báo gói {group_name} sẽ hết hạn vào ngày {expiry_date}. Hãy gia hạn gói hoặc thêm khoá dự phòng để tránh gián đoạn dịch vụ."
     }
   }
 }

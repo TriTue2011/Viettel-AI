@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import base64
 import json
 import logging
 import math
@@ -30,10 +31,12 @@ from .const import (
     FORMAT_TO_RETURN_OPTION,
     FORMAT_WAV,
     MODEL_HUB_BASE_URL,
+    MODEL_HUB_OCR_ENDPOINT,
     MODEL_HUB_STT_ENDPOINT,
     MODEL_HUB_STT_MODEL,
     MODEL_HUB_TTS_ENDPOINT,
     MODEL_HUB_TTS_MODEL,
+    OCR_TIMEOUT_SECONDS,
     SOURCE_COOLDOWN_SECONDS,
     STT_ENDPOINT,
     STT_TIMEOUT_SECONDS,
@@ -180,6 +183,162 @@ class PlateDetectionResult:
     mo_ta: str
     request_id: str | None = None
     response_code: Any = None
+
+
+@dataclass(frozen=True)
+class OCRResult:
+    """Structured result returned by Viettel AI document OCR (/ocr)."""
+
+    trang: list[str]
+
+
+_EXPIRY_HEADER_NAMES: tuple[str, ...] = (
+    "X-Token-Expires-At",
+    "X-Package-Expires-At",
+    "X-Subscription-Expires-At",
+    "X-Expires-At",
+    "X-Expired-At",
+)
+_EXPIRY_BODY_KEYS: tuple[str, ...] = (
+    "expires_at",
+    "expired_at",
+    "expiry_date",
+    "expiration_date",
+    "package_expires_at",
+    "token_expires_at",
+)
+
+
+def _parse_expiry_value(raw_value: Any) -> datetime | None:
+    """Parse an ISO-8601, HTTP-date, or Unix timestamp into an aware UTC datetime."""
+    if isinstance(raw_value, bool) or raw_value is None:
+        return None
+    if isinstance(raw_value, (int, float)):
+        ts = float(raw_value)
+        if not math.isfinite(ts) or ts <= 0:
+            return None
+        # Handle millisecond epoch timestamps gracefully
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(raw_value, str):
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return None
+        if cleaned.isascii() and cleaned.isdigit():
+            return _parse_expiry_value(float(cleaned))
+        iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+        try:
+            parsed = datetime.fromisoformat(iso_candidate)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+        except ValueError:
+            pass
+        try:
+            parsed_http = parsedate_to_datetime(cleaned)
+            if parsed_http is None:
+                return None
+            if parsed_http.tzinfo is None:
+                parsed_http = parsed_http.replace(tzinfo=timezone.utc)
+            return parsed_http.astimezone(timezone.utc)
+        except (TypeError, ValueError, IndexError):
+            return None
+    return None
+
+
+def _extract_expiry_datetime(
+    headers: Mapping[str, str] | None = None,
+    payload: Any = None,
+) -> datetime | None:
+    """Extract package/token expiry datetime ONLY when explicitly returned by the API."""
+    if headers:
+        lower_headers = {str(k).lower(): v for k, v in headers.items()}
+        for name in _EXPIRY_HEADER_NAMES:
+            val = lower_headers.get(name.lower())
+            if val:
+                parsed = _parse_expiry_value(val)
+                if parsed is not None:
+                    return parsed
+    if isinstance(payload, dict):
+        for key in _EXPIRY_BODY_KEYS:
+            if key in payload:
+                parsed = _parse_expiry_value(payload.get(key))
+                if parsed is not None:
+                    return parsed
+        for nested_key in ("meta", "metadata", "usage", "subscription", "account"):
+            nested = payload.get(nested_key)
+            if isinstance(nested, dict):
+                for key in _EXPIRY_BODY_KEYS:
+                    if key in nested:
+                        parsed = _parse_expiry_value(nested.get(key))
+                        if parsed is not None:
+                            return parsed
+    return None
+
+
+def _extract_ocr_pages(payload: Any) -> list[str] | None:
+    """Extract list of markdown strings from a Viettel Model Hub /ocr response."""
+    if not isinstance(payload, dict):
+        return None
+    pages = payload.get("pages")
+    if not isinstance(pages, list):
+        return None
+    extracted: list[str] = []
+    for page in pages:
+        if isinstance(page, dict):
+            md = page.get("markdown")
+            if isinstance(md, str):
+                extracted.append(md)
+            elif md is not None:
+                extracted.append(str(md))
+            else:
+                extracted.append("")
+        elif isinstance(page, str):
+            extracted.append(page)
+    if pages and not extracted:
+        return None
+    return extracted
+
+
+def _describe_payload_summary(payload: Any) -> str:
+    """Summarize a payload's type and field/item count without logging raw key names."""
+    if isinstance(payload, dict):
+        return f"dict(fields={len(payload)})"
+    if isinstance(payload, list):
+        return f"list(len={len(payload)})"
+    return type(payload).__name__
+
+
+def _serialize_json_bytes(payload: dict[str, Any]) -> bytes:
+    """Serialize a JSON payload to UTF-8 bytes off the event loop."""
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _encode_ocr_document_payload(
+    image_bytes: bytes,
+    model: str,
+    content_type: str,
+) -> bytes:
+    """Base64-encode an OCR image and serialize the JSON request body."""
+    mime = (
+        content_type.strip()
+        if isinstance(content_type, str) and content_type.strip()
+        else "image/jpeg"
+    )
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    data_url = f"data:{mime};base64,{b64}"
+    payload: dict[str, Any] = {
+        "model": model,
+        "document": {
+            "type": "image_url",
+            "image_url": data_url,
+        },
+    }
+    return _serialize_json_bytes(payload)
 
 
 def sanitize_secrets(message: str, secrets: Iterable[str] = ()) -> str:
@@ -447,6 +606,7 @@ class ViettelAIClient:
         self._session = session
         self._token = token
         self._base_url = base_url.rstrip("/")
+        self.last_expiry: datetime | None = None
 
     def __repr__(self) -> str:
         """Return a safe representation with the token redacted."""
@@ -488,6 +648,9 @@ class ViettelAIClient:
                 content_type = resp.headers.get("Content-Type", "").lower()
                 request_id = resp.headers.get("request_id")
                 retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                expiry = _extract_expiry_datetime(resp.headers)
+                if expiry is not None:
+                    self.last_expiry = expiry
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
             raise ViettelAIConnectionError(
                 _sanitize_message(f"Lỗi kết nối Viettel AI TTS: {err}", self._token)
@@ -618,6 +781,9 @@ class ViettelAIClient:
                 raw = await resp.read()
                 status = resp.status
                 retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                expiry = _extract_expiry_datetime(resp.headers)
+                if expiry is not None:
+                    self.last_expiry = expiry
         except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
             raise ViettelAIConnectionError(
                 _sanitize_message(f"Lỗi kết nối Viettel AI STT: {err}", self._token)
@@ -642,6 +808,10 @@ class ViettelAIClient:
                 http_status=status if status >= 400 else None,
                 retry_after=retry_after,
             )
+
+        body_expiry = _extract_expiry_datetime(payload=payload)
+        if body_expiry is not None:
+            self.last_expiry = body_expiry
 
         if status >= 400:
             code, message = _extract_error_fields(payload)
@@ -823,13 +993,23 @@ class ModelHubClient:
         session: aiohttp.ClientSession,
         api_key: str,
         base_url: str = MODEL_HUB_BASE_URL,
+        *,
+        executor_job: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         """Initialize the Model Hub client."""
         self._session = session
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
+        self._executor_job = executor_job
         self._strip_extra_tts_params = False
         self._logged_extra_params_fallback = False
+        self.last_expiry: datetime | None = None
+
+    def set_executor_job(
+        self, executor_job: Callable[..., Awaitable[Any]] | None
+    ) -> None:
+        """Configure the Home Assistant executor runner for CPU-bound OCR encoding."""
+        self._executor_job = executor_job
 
     def __repr__(self) -> str:
         """Return a safe representation with the API key redacted."""
@@ -856,6 +1036,9 @@ class ModelHubClient:
                 timeout=timeout,
             ) as resp:
                 raw = await resp.read()
+                expiry = _extract_expiry_datetime(resp.headers)
+                if expiry is not None:
+                    self.last_expiry = expiry
                 return (
                     resp.status,
                     raw,
@@ -1087,3 +1270,151 @@ class ModelHubClient:
             )
 
         return text
+
+    async def _post_ocr_json(
+        self,
+        url: str,
+        payload: dict[str, Any] | bytes,
+        service_label: str,
+        *,
+        executor_job: Callable[..., Awaitable[Any]] | None = None,
+    ) -> Any:
+        """POST JSON payload to a Model Hub OCR endpoint and return decoded JSON."""
+        if isinstance(payload, (bytes, bytearray)):
+            body_bytes = bytes(payload)
+        else:
+            run_in_executor = (
+                executor_job if executor_job is not None else self._executor_job
+            )
+            if run_in_executor is not None:
+                body_bytes = await run_in_executor(_serialize_json_bytes, payload)
+            else:
+                body_bytes = await asyncio.to_thread(_serialize_json_bytes, payload)
+        headers = {
+            **self._auth_headers("application/json"),
+            "Content-Type": "application/json",
+        }
+        timeout = aiohttp.ClientTimeout(total=OCR_TIMEOUT_SECONDS)
+        try:
+            async with self._session.post(
+                url,
+                headers=headers,
+                data=body_bytes,
+                timeout=timeout,
+            ) as resp:
+                raw = await resp.read()
+                status = resp.status
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                expiry = _extract_expiry_datetime(resp.headers)
+                if expiry is not None:
+                    self.last_expiry = expiry
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as err:
+            raise ViettelAIConnectionError(
+                _sanitize_message(f"Lỗi kết nối {service_label}: {err}", self._api_key)
+            ) from err
+
+        if status in (401, 403, 402, 429):
+            decoded_ok, decoded = _try_decode_json(raw)
+            if decoded_ok:
+                body_expiry = _extract_expiry_datetime(payload=decoded)
+                if body_expiry is not None:
+                    self.last_expiry = body_expiry
+            code, message, err_type = (
+                _extract_openai_error_fields(decoded)
+                if decoded_ok
+                else (None, None, None)
+            )
+            raise _build_classified_error(
+                service_label=service_label,
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._api_key,
+                error_type=err_type,
+                auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+                retry_after=retry_after,
+            )
+
+        decoded_ok, decoded = _try_decode_json(raw)
+        if not decoded_ok:
+            raise ViettelAIAPIError(
+                f"Phản hồi {service_label} không phải JSON hợp lệ (HTTP {status})",
+                http_status=status if status >= 400 else None,
+                retry_after=retry_after,
+            )
+
+        body_expiry = _extract_expiry_datetime(payload=decoded)
+        if body_expiry is not None:
+            self.last_expiry = body_expiry
+
+        if status >= 400:
+            code, message, err_type = _extract_openai_error_fields(decoded)
+            raise _build_classified_error(
+                service_label=service_label,
+                http_status=status,
+                code=code,
+                message=message,
+                secret=self._api_key,
+                error_type=err_type,
+                auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+                retry_after=retry_after,
+            )
+
+        if isinstance(decoded, dict) and decoded.get("error"):
+            code, message, err_type = _extract_openai_error_fields(decoded)
+            raise _build_classified_error(
+                service_label=service_label,
+                http_status=None,
+                code=code,
+                message=message,
+                secret=self._api_key,
+                error_type=err_type,
+                auth_prefix="API key Model Hub không hợp lệ hoặc bị từ chối",
+                retry_after=retry_after,
+            )
+
+        return decoded
+
+    async def async_ocr_document(
+        self,
+        image_bytes: bytes,
+        model: str,
+        content_type: str = "image/jpeg",
+        *,
+        executor_job: Callable[..., Awaitable[Any]] | None = None,
+    ) -> OCRResult:
+        """Extract structured markdown pages from a document image via /ocr."""
+        run_in_executor = (
+            executor_job if executor_job is not None else self._executor_job
+        )
+        if run_in_executor is not None:
+            body_bytes = await run_in_executor(
+                _encode_ocr_document_payload,
+                image_bytes,
+                model,
+                content_type,
+            )
+        else:
+            body_bytes = await asyncio.to_thread(
+                _encode_ocr_document_payload,
+                image_bytes,
+                model,
+                content_type,
+            )
+        url = f"{self._base_url}{MODEL_HUB_OCR_ENDPOINT}"
+        decoded = await self._post_ocr_json(
+            url,
+            body_bytes,
+            "Model Hub OCR giấy tờ",
+            executor_job=run_in_executor,
+        )
+        pages = _extract_ocr_pages(decoded)
+        if pages is None:
+            _LOGGER.warning(
+                "Không tìm thấy trường 'pages' trong phản hồi Model Hub OCR; tóm tắt: %s",
+                _describe_payload_summary(decoded),
+            )
+            raise ViettelAIAPIError(
+                "Không đọc được các trang OCR từ phản hồi Model Hub"
+            )
+        return OCRResult(trang=pages)

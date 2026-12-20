@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import asyncio
 import io
 import os
 import sys
@@ -14,7 +15,9 @@ import wave
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from homeassistant.config_entries import UNDEFINED, UnknownEntry
 from homeassistant.core import ServiceCall, SupportsResponse
+from homeassistant.helpers import issue_registry as ir
 import pytest_asyncio
 
 # HA 2023.7.3 in the local test environment imports mutagen inside
@@ -96,6 +99,7 @@ class FakeViettelServer:
     stt_handler: Any = None
     model_hub_tts_handler: Any = None
     model_hub_stt_handler: Any = None
+    model_hub_ocr_handler: Any = None
     anpr_handler: Any = None
     tts_request_id: str = "req-test-001"
     stt_response_payload: dict[str, Any] = field(
@@ -107,6 +111,14 @@ class FakeViettelServer:
     )
     model_hub_stt_payload: dict[str, Any] = field(
         default_factory=lambda: {"text": "xin chào từ model hub"}
+    )
+    model_hub_ocr_payload: dict[str, Any] = field(
+        default_factory=lambda: {
+            "pages": [
+                {"markdown": "# Trang 1\nBiển số: 30A-123.45"},
+                {"markdown": "# Trang 2\nHạn đăng kiểm: 2027-06-01"},
+            ]
+        }
     )
     anpr_response_payload: dict[str, Any] = field(
         default_factory=lambda: {
@@ -312,6 +324,33 @@ class FakeViettelServer:
             )
         return web.json_response(self.model_hub_stt_payload, status=200)
 
+    async def handle_model_hub_ocr(self, request: web.Request) -> web.StreamResponse:
+        body = await request.json()
+        self.requests.append(
+            {
+                "method": request.method,
+                "path": request.path,
+                "query": dict(request.query),
+                "headers": dict(request.headers),
+                "json": body,
+            }
+        )
+        if self.model_hub_ocr_handler is not None:
+            return await self.model_hub_ocr_handler(request, body)
+
+        if not self._is_valid_bearer(request):
+            return web.json_response(
+                {
+                    "error": {
+                        "message": "Invalid API key",
+                        "type": "authentication_error",
+                        "code": "invalid_api_key",
+                    }
+                },
+                status=401,
+            )
+        return web.json_response(self.model_hub_ocr_payload, status=200)
+
     async def handle_anpr(self, request: web.Request) -> web.StreamResponse:
         reader = await request.multipart()
         parts: dict[str, dict[str, Any]] = {}
@@ -368,15 +407,19 @@ async def fake_viettel_server():
     async def _mh_stt(request: web.Request) -> web.StreamResponse:
         return await holder["srv"].handle_model_hub_stt(request)
 
+    async def _mh_ocr(request: web.Request) -> web.StreamResponse:
+        return await holder["srv"].handle_model_hub_ocr(request)
+
     async def _anpr(request: web.Request) -> web.StreamResponse:
         return await holder["srv"].handle_anpr(request)
 
-    app = web.Application()
+    app = web.Application(client_max_size=64 * 1024 * 1024)
     app.router.add_post("/tts/speech_synthesis", _tts)
     app.router.add_get("/tts/voices", _voices)
     app.router.add_post("/asr/recognize", _stt)
     app.router.add_post("/model-as-a-service/v1/audio/speech", _mh_tts)
     app.router.add_post("/model-as-a-service/v1/audio/transcriptions", _mh_stt)
+    app.router.add_post("/model-as-a-service/v1/ocr", _mh_ocr)
     app.router.add_post("/plate/detect_plate", _anpr)
 
     async with TestServer(app) as server:
@@ -413,6 +456,8 @@ class FakeConfigEntry:
         self.version = version
         self.data = dict(data or {})
         self.options = dict(options or {})
+        self.runtime_data: Any = None
+        self.async_start_reauth = MagicMock()
         self.update_listeners: list[Any] = []
         self.unload_callbacks: list[Any] = []
 
@@ -430,21 +475,55 @@ class FakeConfigEntry:
 
 
 class FakeConfigEntriesManager:
-    """Minimal config_entries manager supporting setup/unload/options tests."""
+    """Minimal config_entries manager supporting setup/unload/options/flow tests."""
 
-    def __init__(self, entries: list[FakeConfigEntry] | None = None) -> None:
+    def __init__(
+        self,
+        entries: list[FakeConfigEntry] | None = None,
+        *,
+        hass: FakeHass | None = None,
+    ) -> None:
+        self._hass = hass
         self._entries: dict[str, FakeConfigEntry] = {
             e.entry_id: e for e in (entries or [])
         }
+        self.reload_calls: list[str] = []
+        self.update_entry_changes: list[str] = []
         self.async_forward_entry_setups = AsyncMock(return_value=True)
         self.async_unload_platforms = AsyncMock(return_value=True)
-        self.async_reload = AsyncMock(return_value=True)
+        self.async_reload = AsyncMock(side_effect=self._record_reload)
+        self.async_schedule_reload = MagicMock(side_effect=self._record_schedule_reload)
+
+    async def _record_reload(self, entry_id: str) -> bool:
+        self.reload_calls.append(entry_id)
+        return True
+
+    def _record_schedule_reload(self, entry_id: str) -> None:
+        self.reload_calls.append(entry_id)
+
+    def reload_count(self, entry_id: str | None = None) -> int:
+        if entry_id is None:
+            return len(self.reload_calls)
+        return sum(1 for item in self.reload_calls if item == entry_id)
 
     def add(self, entry: FakeConfigEntry) -> None:
         self._entries[entry.entry_id] = entry
 
+    async def async_add(self, entry: FakeConfigEntry) -> None:
+        self._entries[entry.entry_id] = entry
+
+    async def async_remove(self, entry_id: str) -> dict[str, bool]:
+        self._entries.pop(entry_id, None)
+        return {"require_restart": False}
+
     def async_get_entry(self, entry_id: str) -> FakeConfigEntry | None:
         return self._entries.get(entry_id)
+
+    def async_get_known_entry(self, entry_id: str) -> FakeConfigEntry:
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            raise UnknownEntry(entry_id)
+        return entry
 
     def async_entries(self, domain: str | None = None) -> list[FakeConfigEntry]:
         if domain is None:
@@ -460,24 +539,54 @@ class FakeConfigEntriesManager:
         data: dict[str, Any] | object = ...,
         options: dict[str, Any] | object = ...,
         version: int | object = ...,
+        minor_version: int | object = ...,
     ) -> bool:
         changed = False
-        if unique_id is not ... and entry.unique_id != unique_id:
+        if (
+            unique_id is not ...
+            and unique_id is not UNDEFINED
+            and entry.unique_id != unique_id
+        ):
             entry.unique_id = unique_id  # type: ignore[assignment]
             changed = True
-        if title is not ... and entry.title != title:
+        if title is not ... and title is not UNDEFINED and entry.title != title:
             entry.title = title  # type: ignore[assignment]
             changed = True
-        if data is not ...:
-            entry.data = dict(data)  # type: ignore[arg-type]
-            changed = True
-        if options is not ...:
-            entry.options = dict(options)  # type: ignore[arg-type]
-            changed = True
-        if version is not ... and entry.version != version:
+        if data is not ... and data is not UNDEFINED:
+            new_data = dict(data)  # type: ignore[arg-type]
+            if entry.data != new_data:
+                entry.data = new_data
+                changed = True
+        if options is not ... and options is not UNDEFINED:
+            new_options = dict(options)  # type: ignore[arg-type]
+            if entry.options != new_options:
+                entry.options = new_options
+                changed = True
+        if version is not ... and version is not UNDEFINED and entry.version != version:
             entry.version = version  # type: ignore[assignment]
             changed = True
-        return changed
+        if (
+            minor_version is not ...
+            and minor_version is not UNDEFINED
+            and getattr(entry, "minor_version", None) != minor_version
+        ):
+            entry.minor_version = minor_version  # type: ignore[attr-defined]
+            changed = True
+        if not changed:
+            return False
+        self.update_entry_changes.append(entry.entry_id)
+        if self._hass is not None and entry.update_listeners:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                for listener in list(entry.update_listeners):
+                    self._hass.async_create_task(
+                        listener(self._hass, entry),
+                        name=f"config entry update listener {entry.entry_id}",
+                    )
+        return True
 
 
 class FakeServiceRegistry:
@@ -568,6 +677,50 @@ class FakeConfig:
         return False
 
 
+class FakeIssueRegistry:
+    """Minimal Home Assistant IssueRegistry double for Repairs tests."""
+
+    def __init__(self) -> None:
+        self.issues: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def async_get_or_create(
+        self,
+        domain: str,
+        issue_id: str,
+        *,
+        breaks_in_ha_version: str | None = None,
+        data: dict[str, str | int | float | None] | None = None,
+        is_fixable: bool = False,
+        is_persistent: bool = False,
+        issue_domain: str | None = None,
+        learn_more_url: str | None = None,
+        severity: Any = None,
+        translation_key: str = "",
+        translation_placeholders: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        entry = {
+            "domain": domain,
+            "issue_id": issue_id,
+            "breaks_in_ha_version": breaks_in_ha_version,
+            "data": data,
+            "is_fixable": is_fixable,
+            "is_persistent": is_persistent,
+            "issue_domain": issue_domain,
+            "learn_more_url": learn_more_url,
+            "severity": severity,
+            "translation_key": translation_key,
+            "translation_placeholders": dict(translation_placeholders or {}),
+        }
+        self.issues[(domain, issue_id)] = entry
+        return entry
+
+    def async_delete(self, domain: str, issue_id: str) -> None:
+        self.issues.pop((domain, issue_id), None)
+
+    def async_get_issue(self, domain: str, issue_id: str) -> dict[str, Any] | None:
+        return self.issues.get((domain, issue_id))
+
+
 class FakeHass:
     """Minimal HomeAssistant double for testing lifecycle, services, sensors, and flows."""
 
@@ -577,12 +730,27 @@ class FakeHass:
         *,
         allowed_paths: list[str] | None = None,
     ) -> None:
-        self.data: dict[str, Any] = {}
-        self.config_entries = FakeConfigEntriesManager(entries)
+        self.issue_registry = FakeIssueRegistry()
+        self.data: dict[str, Any] = {ir.DATA_REGISTRY: self.issue_registry}
+        self.config_entries = FakeConfigEntriesManager(entries, hass=self)
         self.states = MagicMock()
         self.services = FakeServiceRegistry()
         self.bus = FakeEventBus()
         self.config = FakeConfig(allowed_paths)
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop:
+        try:
+            return asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.get_event_loop()
+
+    def async_create_task(
+        self,
+        target: Any,
+        name: str | None = None,
+    ) -> asyncio.Task[Any]:
+        return asyncio.create_task(target, name=name)
 
     async def async_add_executor_job(self, target: Callable[..., Any], *args: Any) -> Any:
         return target(*args)

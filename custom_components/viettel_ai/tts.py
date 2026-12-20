@@ -1,20 +1,46 @@
 """Text-to-Speech entity platform for the Viettel AI integration."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
+from dataclasses import dataclass
 import logging
 import math
+import re
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.tts import TextToSpeechEntity, TtsAudioType, Voice
+
+try:
+    from homeassistant.components.tts import TTSAudioRequest, TTSAudioResponse
+except ImportError:
+
+    @dataclass
+    class TTSAudioRequest:
+        """Fallback TTS streaming request for older Home Assistant versions."""
+
+        language: str
+        options: dict[str, Any]
+        message_gen: AsyncGenerator[str, None]
+
+    @dataclass
+    class TTSAudioResponse:
+        """Fallback TTS streaming response for older Home Assistant versions."""
+
+        extension: str
+        data_gen: AsyncGenerator[bytes, None]
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import ViettelAIError
-from .audio import concat_mp3, concat_wav, split_text_for_tts
-from .entity import thiet_bi_viettel
+from .audio import (
+    concat_mp3,
+    concat_wav,
+    split_text_for_tts,
+    strip_mp3_tags_for_stream,
+)
 from .const import (
     CONF_FORMAT,
     CONF_SPEED,
@@ -25,7 +51,6 @@ from .const import (
     DEFAULT_SPEED,
     DEFAULT_VOICE,
     DEFAULT_WITHOUT_FILTER,
-    DOMAIN,
     FORMAT_MP3,
     FORMAT_WAV,
     MAX_SPEED,
@@ -33,12 +58,16 @@ from .const import (
     SUPPORTED_LANGUAGES,
     TTS_MAX_CHARS,
 )
+from .entity import ViettelAIEntity
 from .providers import TTSOptions
 
 if TYPE_CHECKING:
     from . import ViettelAIRuntimeData
 
 _LOGGER = logging.getLogger(__name__)
+# Dấu chấm là ranh giới câu khi ký tự kế không phải chữ số, hoặc khi nằm cuối bộ đệm ngay sau một chữ (đọc sớm câu
+# đầu). Cuối bộ đệm mà đứng sau chữ số/khoảng trắng («36.», « .») thì đợi fragment kế — có thể là số thập phân.
+_STREAM_SENTENCE_BOUNDARY_RE = re.compile(r"\.(?=[^\d])|(?<=[^\d\s])\.$|[!?…\n]")
 
 
 def _parse_voice(raw_voice: Any) -> str:
@@ -104,14 +133,15 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Viettel AI TTS entity from a config entry."""
-    runtime: ViettelAIRuntimeData = hass.data[DOMAIN][config_entry.entry_id]
+    runtime: ViettelAIRuntimeData = config_entry.runtime_data
     async_add_entities([ViettelAITTSEntity(config_entry, runtime)])
 
 
-class ViettelAITTSEntity(TextToSpeechEntity):
+class ViettelAITTSEntity(TextToSpeechEntity, ViettelAIEntity):
     """Viettel AI Text-to-Speech entity."""
 
-    _attr_name = "Viettel AI TTS"
+    _attr_has_entity_name = True
+    _attr_translation_key = "tts"
 
     def __init__(
         self,
@@ -119,10 +149,10 @@ class ViettelAITTSEntity(TextToSpeechEntity):
         runtime: ViettelAIRuntimeData,
     ) -> None:
         """Initialize the Viettel AI TTS entity."""
+        ViettelAIEntity.__init__(self, config_entry.entry_id)
         self._config_entry = config_entry
         self._runtime = runtime
         self._attr_unique_id = f"{config_entry.entry_id}_tts"
-        self._attr_device_info = thiet_bi_viettel(config_entry.entry_id)
 
     @property
     def supported_languages(self) -> list[str]:
@@ -217,3 +247,110 @@ class ViettelAITTSEntity(TextToSpeechEntity):
                 ) from err
 
         return (audio_format, combined)
+
+    async def async_stream_tts_audio(
+        self, request: TTSAudioRequest
+    ) -> TTSAudioResponse:
+        """Stream synthesized TTS audio from an async text generator."""
+        effective = {**self.default_options, **(request.options or {})}
+        voice = _parse_voice(effective.get(CONF_VOICE))
+        speed = _parse_speed(effective.get(CONF_SPEED))
+        audio_format = _parse_format(effective.get(CONF_FORMAT))
+        without_filter = _parse_without_filter(effective.get(CONF_WITHOUT_FILTER))
+        tts_options = TTSOptions(
+            voice=voice,
+            speed=speed,
+            audio_format=audio_format,
+            without_filter=without_filter,
+        )
+
+        async def _synthesize(chunk: str) -> bytes:
+            try:
+                return await self._runtime.router.tts(chunk, tts_options)
+            except ViettelAIError as err:
+                _LOGGER.error("Lỗi Viettel AI TTS: %s", err)
+                raise HomeAssistantError(str(err)) from err
+
+        async def _data_gen() -> AsyncGenerator[bytes, None]:
+            if audio_format == FORMAT_MP3:
+                buffer = ""
+                has_text = False
+                is_first = True
+
+                async def _emit_text_chunks(text: str) -> AsyncGenerator[bytes, None]:
+                    nonlocal has_text, is_first
+                    for chunk in split_text_for_tts(text, TTS_MAX_CHARS):
+                        has_text = True
+                        audio_data = await _synthesize(chunk)
+                        processed = strip_mp3_tags_for_stream(
+                            audio_data, is_first=is_first
+                        )
+                        if processed:
+                            is_first = False
+                            yield processed
+
+                async for fragment in request.message_gen:
+                    if not isinstance(fragment, str):
+                        raise HomeAssistantError("Nội dung văn bản không được để trống")
+                    if not fragment:
+                        continue
+                    buffer += fragment
+
+                    matches = list(_STREAM_SENTENCE_BOUNDARY_RE.finditer(buffer))
+                    if matches:
+                        split_idx = matches[-1].end()
+                        complete = buffer[:split_idx]
+                        buffer = buffer[split_idx:]
+                        async for out in _emit_text_chunks(complete):
+                            yield out
+                    elif len(buffer) > TTS_MAX_CHARS:
+                        pending_chunks = split_text_for_tts(buffer, TTS_MAX_CHARS)
+                        if len(pending_chunks) > 1:
+                            # Giữ nguyên phần đuôi GỐC của bộ đệm (kể cả khoảng trắng cuối): chunk đã bị strip
+                            # nên gán thẳng sẽ dính chữ với fragment kế («xin » + «chào» ⇒ «xinchào»).
+                            tail_at = buffer.rfind(pending_chunks[-1])
+                            buffer = buffer[tail_at:] if tail_at >= 0 else pending_chunks[-1]
+                            for chunk in pending_chunks[:-1]:
+                                has_text = True
+                                audio_data = await _synthesize(chunk)
+                                processed = strip_mp3_tags_for_stream(
+                                    audio_data, is_first=is_first
+                                )
+                                if processed:
+                                    is_first = False
+                                    yield processed
+                        elif pending_chunks:
+                            pass  # một chunk: giữ nguyên bộ đệm gốc (không strip)
+                        else:
+                            buffer = ""
+
+                if buffer:
+                    async for out in _emit_text_chunks(buffer):
+                        yield out
+
+                if not has_text:
+                    raise HomeAssistantError("Nội dung văn bản không được để trống")
+                return
+
+            parts: list[str] = []
+            async for fragment in request.message_gen:
+                if not isinstance(fragment, str):
+                    raise HomeAssistantError("Nội dung văn bản không được để trống")
+                parts.append(fragment)
+
+            chunks = split_text_for_tts("".join(parts), TTS_MAX_CHARS)
+            if not chunks:
+                raise HomeAssistantError("Nội dung văn bản không được để trống")
+
+            audio_chunks = [await _synthesize(chunk) for chunk in chunks]
+            if len(audio_chunks) == 1:
+                yield audio_chunks[0]
+                return
+            try:
+                yield concat_wav(audio_chunks)
+            except ValueError as err:
+                raise HomeAssistantError(
+                    f"Không thể nối các đoạn WAV: {err}"
+                ) from err
+
+        return TTSAudioResponse(audio_format, _data_gen())

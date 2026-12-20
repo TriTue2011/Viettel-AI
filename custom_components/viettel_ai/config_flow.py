@@ -1,7 +1,9 @@
 """Config flow for the Viettel AI TTS & STT integration."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -62,11 +64,13 @@ from .providers import (
     APIKeyConfig,
     assign_effective_labels,
     compute_key_id,
+    get_all_entry_secrets,
     get_effective_keys_and_mode,
     mask_secret,
     normalize_key_list,
     resolve_default_source_mode,
 )
+from .repairs import async_clear_entry_issues
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -350,17 +354,12 @@ def _normalize_options_after_key_change(
     }
 
 
-def _save_keys_and_options(
-    hass: Any,
-    entry: config_entries.ConfigEntry | None,
+def _build_v2_data(
+    entry: config_entries.ConfigEntry,
     trial_keys: list[APIKeyConfig],
     mh_keys: list[APIKeyConfig],
-    new_options: dict[str, Any],
-) -> None:
-    """Persist normalized v2 key lists to entry.data and drop legacy single-key fields."""
-    if hass is None or entry is None:
-        return
-
+) -> dict[str, Any]:
+    """Build normalized v2 entry.data dict without legacy v1 single-key fields."""
     new_data: dict[str, Any] = dict(entry.data) if entry.data else {}
     new_data.pop(CONF_TOKEN, None)
     new_data.pop(CONF_MODEL_HUB_API_KEY, None)
@@ -368,9 +367,39 @@ def _save_keys_and_options(
         trial_keys, SOURCE_TRAI_NGHIEM
     )
     new_data[CONF_MODEL_HUB_KEYS] = normalize_key_list(mh_keys, SOURCE_MODEL_HUB)
+    return new_data
 
-    _ = new_options
-    hass.config_entries.async_update_entry(entry, data=new_data)
+
+async def _async_reload_entry(hass: Any, entry_id: str) -> None:
+    """Reload a config entry once, preferring async_schedule_reload when available."""
+    schedule_reload = getattr(hass.config_entries, "async_schedule_reload", None)
+    if callable(schedule_reload):
+        schedule_reload(entry_id)
+        return
+    await hass.config_entries.async_reload(entry_id)
+
+
+async def _async_save_entry_and_reload(
+    hass: Any,
+    entry: config_entries.ConfigEntry | None,
+    *,
+    data: dict[str, Any] | None = None,
+    options: dict[str, Any] | None = None,
+) -> bool:
+    """Persist entry data and/or options in one update and reload once if changed."""
+    if hass is None or entry is None:
+        return False
+    update_kwargs: dict[str, Any] = {}
+    if data is not None:
+        update_kwargs["data"] = data
+    if options is not None:
+        update_kwargs["options"] = options
+    if not update_kwargs:
+        return False
+    changed = hass.config_entries.async_update_entry(entry, **update_kwargs)
+    if changed:
+        await _async_reload_entry(hass, entry.entry_id)
+    return bool(changed)
 
 
 async def _async_validate_single_key(
@@ -419,6 +448,74 @@ class ViettelAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._trial_keys: list[APIKeyConfig] = []
         self._mh_keys: list[APIKeyConfig] = []
         self._pending_key_type: str = SOURCE_TRAI_NGHIEM
+
+    def _get_entry_from_context(
+        self,
+        *,
+        getter_name: str,
+    ) -> config_entries.ConfigEntry | None:
+        """Retrieve target config entry via core ConfigFlow helper or legacy fallback."""
+        getter = getattr(self, getter_name, None)
+        if callable(getter):
+            try:
+                entry = getter()
+            except (
+                KeyError,
+                ValueError,
+                AssertionError,
+                LookupError,
+                config_entries.UnknownEntry,
+            ):
+                entry = None
+            if entry is not None:
+                return entry
+
+        entry_id = (
+            self.context.get("entry_id")
+            if isinstance(self.context, Mapping)
+            else None
+        )
+        if not entry_id or getattr(self, "hass", None) is None:
+            return None
+        return self.hass.config_entries.async_get_entry(entry_id)
+
+    def _get_reauth_target_entry(self) -> config_entries.ConfigEntry | None:
+        """Return the config entry targeted by the active reauth flow."""
+        return self._get_entry_from_context(
+            getter_name="_get_reauth_entry",
+        )
+
+    def _get_reconfigure_target_entry(self) -> config_entries.ConfigEntry | None:
+        """Return the config entry targeted by the active reconfigure flow."""
+        return self._get_entry_from_context(
+            getter_name="_get_reconfigure_entry",
+        )
+
+    async def _async_update_reload_and_abort(
+        self,
+        entry: config_entries.ConfigEntry,
+        *,
+        data: dict[str, Any],
+        options: dict[str, Any] | None = None,
+        reason: str,
+    ) -> FlowResult:
+        """Update config entry, reload it, and abort consistently across HA versions."""
+        core_helper = getattr(super(), "async_update_reload_and_abort", None)
+        if callable(core_helper):
+            kwargs: dict[str, Any] = {"data": data, "reason": reason}
+            if options is not None:
+                kwargs["options"] = options
+            result = core_helper(entry, **kwargs)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        update_kwargs: dict[str, Any] = {"data": data}
+        if options is not None:
+            update_kwargs["options"] = options
+        self.hass.config_entries.async_update_entry(entry, **update_kwargs)
+        await _async_reload_entry(self.hass, entry.entry_id)
+        return self.async_abort(reason=reason)
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -571,6 +668,236 @@ class ViettelAIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             },
         )
 
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> FlowResult:
+        """Handle reauthentication when configured credentials fail."""
+        _ = entry_data
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Prompt for a valid credential to reauthenticate an existing entry."""
+        entry = self._get_reauth_target_entry()
+        if entry is None:
+            return self.async_abort(reason="unknown")
+
+        raw_trial, raw_mh, mode = get_effective_keys_and_mode(entry)
+        trial_keys = list(raw_trial)
+        mh_keys = list(raw_mh)
+        default_key_type = (
+            SOURCE_MODEL_HUB
+            if mode == SOURCE_MODEL_HUB or (not trial_keys and mh_keys)
+            else SOURCE_TRAI_NGHIEM
+        )
+        selected_key_type = default_key_type
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            raw_type = user_input.get(CONF_KEY_TYPE)
+            key_type = raw_type.strip() if isinstance(raw_type, str) else ""
+            if key_type not in _VALID_KEY_TYPES:
+                key_type = default_key_type
+            selected_key_type = key_type
+
+            raw_val = user_input.get(CONF_KEY_VALUE)
+            key_val = raw_val.strip() if isinstance(raw_val, str) else ""
+            raw_label = user_input.get(CONF_KEY_LABEL)
+            label = raw_label.strip() if isinstance(raw_label, str) else ""
+
+            same_group = (
+                trial_keys if key_type == SOURCE_TRAI_NGHIEM else mh_keys
+            )
+            other_group = (
+                mh_keys if key_type == SOURCE_TRAI_NGHIEM else trial_keys
+            )
+
+            if not key_val:
+                errors[CONF_KEY_VALUE] = "empty_key"
+            elif any(item.key.strip() == key_val for item in other_group):
+                errors[CONF_KEY_VALUE] = "duplicate_key"
+            else:
+                secrets = (*get_all_entry_secrets(entry), key_val)
+                await _async_validate_single_key(
+                    self.hass, key_type, key_val, secrets, errors
+                )
+
+            if not errors:
+                existing = next(
+                    (item for item in same_group if item.key.strip() == key_val),
+                    None,
+                )
+                if existing is not None:
+                    updated_key = APIKeyConfig(
+                        key_id=existing.key_id,
+                        group=key_type,
+                        key=key_val,
+                        label=label if label else existing.label,
+                        enabled=True,
+                    )
+                    updated_group = [
+                        updated_key,
+                        *(
+                            item
+                            for item in same_group
+                            if item.key_id != existing.key_id
+                        ),
+                    ]
+                else:
+                    new_key = APIKeyConfig(
+                        key_id=compute_key_id(key_type, key_val),
+                        group=key_type,
+                        key=key_val,
+                        label=label,
+                        enabled=True,
+                    )
+                    updated_group = [new_key, *same_group]
+
+                if key_type == SOURCE_TRAI_NGHIEM:
+                    trial_keys = updated_group
+                else:
+                    mh_keys = updated_group
+
+                raw_options = dict(entry.options) if entry.options else {}
+                new_options = _normalize_options_after_key_change(
+                    raw_options, trial_keys, mh_keys
+                )
+                if (
+                    new_options.get(CONF_SOURCE_MODE)
+                    in (SOURCE_TRAI_NGHIEM, SOURCE_MODEL_HUB)
+                    and new_options[CONF_SOURCE_MODE] != key_type
+                ):
+                    new_options[CONF_SOURCE_MODE] = key_type
+                new_data = _build_v2_data(entry, trial_keys, mh_keys)
+                async_clear_entry_issues(self.hass, entry.entry_id)
+                return await self._async_update_reload_and_abort(
+                    entry,
+                    data=new_data,
+                    options=new_options,
+                    reason="reauth_successful",
+                )
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_KEY_TYPE, default=selected_key_type
+                ): _build_key_type_selector(),
+                vol.Required(CONF_KEY_VALUE, default=""): _build_password_selector(),
+                vol.Optional(CONF_KEY_LABEL, default=""): _build_text_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+            },
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Reconfigure source mode and optionally add a new validated key."""
+        entry = self._get_reconfigure_target_entry()
+        if entry is None:
+            return self.async_abort(reason="unknown")
+
+        raw_trial, raw_mh, current_mode = get_effective_keys_and_mode(entry)
+        trial_keys = list(raw_trial)
+        mh_keys = list(raw_mh)
+        raw_options = dict(entry.options) if entry.options else {}
+        selected_mode = current_mode
+        selected_key_type = SOURCE_TRAI_NGHIEM
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            raw_mode = user_input.get(CONF_SOURCE_MODE)
+            requested_mode = raw_mode.strip() if isinstance(raw_mode, str) else ""
+            if requested_mode in VALID_SOURCE_MODES:
+                selected_mode = requested_mode
+
+            raw_type = user_input.get(CONF_KEY_TYPE)
+            key_type = raw_type.strip() if isinstance(raw_type, str) else ""
+            if key_type not in _VALID_KEY_TYPES:
+                key_type = SOURCE_TRAI_NGHIEM
+            selected_key_type = key_type
+
+            raw_val = user_input.get(CONF_KEY_VALUE)
+            key_val = raw_val.strip() if isinstance(raw_val, str) else ""
+            raw_label = user_input.get(CONF_KEY_LABEL)
+            label = raw_label.strip() if isinstance(raw_label, str) else ""
+
+            candidate_trial = list(trial_keys)
+            candidate_mh = list(mh_keys)
+            if key_val:
+                if _has_duplicate_key(key_val, trial_keys, mh_keys):
+                    errors[CONF_KEY_VALUE] = "duplicate_key"
+                else:
+                    secrets = (*get_all_entry_secrets(entry), key_val)
+                    await _async_validate_single_key(
+                        self.hass, key_type, key_val, secrets, errors
+                    )
+                    if not errors:
+                        new_key = APIKeyConfig(
+                            key_id=compute_key_id(key_type, key_val),
+                            group=key_type,
+                            key=key_val,
+                            label=label,
+                            enabled=True,
+                        )
+                        if key_type == SOURCE_TRAI_NGHIEM:
+                            candidate_trial.insert(0, new_key)
+                        else:
+                            candidate_mh.insert(0, new_key)
+
+            effective_mode = requested_mode
+            if not errors:
+                has_trial = any(item.enabled for item in candidate_trial)
+                has_mh = any(item.enabled for item in candidate_mh)
+                if not has_trial and not has_mh:
+                    errors["base"] = "no_api_key"
+                else:
+                    effective_mode = _validate_source_mode(
+                        requested_mode, has_trial, has_mh, errors
+                    )
+
+            if not errors:
+                new_data = _build_v2_data(entry, candidate_trial, candidate_mh)
+                new_options = _normalize_options_after_key_change(
+                    raw_options, candidate_trial, candidate_mh
+                )
+                new_options[CONF_SOURCE_MODE] = effective_mode
+                async_clear_entry_issues(self.hass, entry.entry_id)
+                return await self._async_update_reload_and_abort(
+                    entry,
+                    data=new_data,
+                    options=new_options,
+                    reason="reconfigure_successful",
+                )
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_SOURCE_MODE, default=selected_mode
+                ): _build_source_mode_selector(),
+                vol.Optional(
+                    CONF_KEY_TYPE, default=selected_key_type
+                ): _build_key_type_selector(),
+                vol.Optional(CONF_KEY_VALUE, default=""): _build_password_selector(),
+                vol.Optional(CONF_KEY_LABEL, default=""): _build_text_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "keys_summary": _format_keys_summary(trial_keys, mh_keys)
+            },
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(
@@ -715,8 +1042,15 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
                 new_options = _normalize_options_after_key_change(
                     base_options, trial_keys, mh_keys
                 )
-                _save_keys_and_options(
-                    self.hass, entry, trial_keys, mh_keys, new_options
+                await _async_save_entry_and_reload(
+                    self.hass,
+                    entry,
+                    data=(
+                        _build_v2_data(entry, trial_keys, mh_keys)
+                        if entry is not None
+                        else None
+                    ),
+                    options=new_options,
                 )
                 return self.async_create_entry(title="", data=new_options)
 
@@ -820,7 +1154,16 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
             new_options = _normalize_options_after_key_change(
                 base_options, new_trial, new_mh
             )
-            _save_keys_and_options(self.hass, entry, new_trial, new_mh, new_options)
+            await _async_save_entry_and_reload(
+                self.hass,
+                entry,
+                data=(
+                    _build_v2_data(entry, new_trial, new_mh)
+                    if entry is not None
+                    else None
+                ),
+                options=new_options,
+            )
             return self.async_create_entry(title="", data=new_options)
 
         schema = vol.Schema(
@@ -879,8 +1222,15 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
                 new_options = _normalize_options_after_key_change(
                     base_options, trial_keys, mh_keys
                 )
-                _save_keys_and_options(
-                    self.hass, entry, trial_keys, mh_keys, new_options
+                await _async_save_entry_and_reload(
+                    self.hass,
+                    entry,
+                    data=(
+                        _build_v2_data(entry, trial_keys, mh_keys)
+                        if entry is not None
+                        else None
+                    ),
+                    options=new_options,
                 )
                 return self.async_create_entry(title="", data=new_options)
 
@@ -937,8 +1287,15 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
                     new_options = _normalize_options_after_key_change(
                         base_options, new_trial, new_mh
                     )
-                    _save_keys_and_options(
-                        self.hass, entry, new_trial, new_mh, new_options
+                    await _async_save_entry_and_reload(
+                        self.hass,
+                        entry,
+                        data=(
+                            _build_v2_data(entry, new_trial, new_mh)
+                            if entry is not None
+                            else None
+                        ),
+                        options=new_options,
                     )
                     return self.async_create_entry(title="", data=new_options)
 
@@ -967,8 +1324,8 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
         has_mh = any(item.enabled for item in mh_keys)
 
         voices: list[tuple[str, str]] = list(DEFAULT_VOICES)
-        if entry is not None and getattr(self, "hass", None) is not None:
-            runtime = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        if entry is not None:
+            runtime = getattr(entry, "runtime_data", None)
             runtime_voices = getattr(runtime, "voices", None)
             if isinstance(runtime_voices, list) and runtime_voices:
                 voices = list(runtime_voices)
@@ -1079,6 +1436,11 @@ class ViettelAIOptionsFlow(config_entries.OptionsFlow):
                 CONF_FORMAT: audio_format,
                 CONF_WITHOUT_FILTER: without_filter,
             }
+            await _async_save_entry_and_reload(
+                self.hass,
+                entry,
+                options=new_options,
+            )
             return self.async_create_entry(title="", data=new_options)
 
         return self.async_show_form(

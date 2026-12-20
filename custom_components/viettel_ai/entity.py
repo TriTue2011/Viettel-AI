@@ -8,6 +8,8 @@ try:  # HA ≥ 2023.9
 except ImportError:  # HA cũ (bộ test cục bộ dùng 2023.7)
     from homeassistant.helpers.entity import DeviceInfo
 
+from homeassistant.helpers.entity import Entity
+
 from .const import DOMAIN
 
 
@@ -20,3 +22,13 @@ def thiet_bi_viettel(entry_id: str) -> DeviceInfo:
         entry_type=DeviceEntryType.SERVICE,
         configuration_url="https://viettelai.vn/dashboard/service",
     )
+
+
+class ViettelAIEntity(Entity):
+    """Base entity sharing device info and entity naming conventions."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, entry_id: str) -> None:
+        """Bind entity to the shared Viettel AI service device."""
+        self._attr_device_info = thiet_bi_viettel(entry_id)

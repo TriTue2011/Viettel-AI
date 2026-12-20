@@ -8,7 +8,7 @@
           "key_type": "Key type"
         },
         "data_description": {
-          "key_type": "Select whether to add a Trial package token (TTS, STT, ANPR) or a Model Hub API key (OpenAI-compatible TTS/STT)."
+          "key_type": "Select whether to add a Trial package token (TTS, STT, ANPR) or a Model Hub API key (OpenAI-compatible TTS/STT/OCR)."
         }
       },
       "add_key": {
@@ -34,6 +34,36 @@
           "add_another": "Enable to return and add another Trial token or Model Hub API key.",
           "source_mode": "Choose 'trai_nghiem_truoc' (Trial first with automatic failover to Model Hub), 'trai_nghiem' (Trial only), or 'model_hub' (Model Hub only)."
         }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Viettel AI",
+        "description": "All configured API keys failed authentication (401/403). Enter a valid replacement token or API key to restore the integration.\n\nCurrent keys:\n{keys_summary}",
+        "data": {
+          "key_type": "Key type",
+          "key": "API key / token",
+          "label": "Label (optional)"
+        },
+        "data_description": {
+          "key_type": "Select the type of key you are updating or replacing.",
+          "key": "Paste a valid Viettel AI token or API key. It is masked on input and never written to logs or diagnostics.",
+          "label": "Friendly name to recognize this key (e.g., \"Main account\", \"Backup 2\")."
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Viettel AI",
+        "description": "Update the source mode or add a replacement Viettel AI key without removing this integration.\n\nCurrent keys:\n{keys_summary}",
+        "data": {
+          "source_mode": "Source mode",
+          "key_type": "Key type",
+          "key": "API key / token (optional)",
+          "label": "Label (optional)"
+        },
+        "data_description": {
+          "source_mode": "Choose 'trai_nghiem_truoc' (Trial first with automatic failover to Model Hub), 'trai_nghiem' (Trial only), or 'model_hub' (Model Hub only).",
+          "key_type": "Select the type of key to add or replace if entering a key below.",
+          "key": "Leave empty to keep existing keys, or paste a new Viettel AI token or API key.",
+          "label": "Friendly name to recognize the key."
+        }
       }
     },
     "error": {
@@ -47,7 +77,10 @@
       "unknown": "An unexpected error occurred. Please try again later."
     },
     "abort": {
-      "already_configured": "Viettel AI is already configured."
+      "already_configured": "Viettel AI is already configured.",
+      "reauth_successful": "Re-authentication was successful.",
+      "reconfigure_successful": "Reconfiguration was successful.",
+      "unknown": "An unexpected error occurred."
     }
   },
   "options": {
@@ -150,6 +183,95 @@
       "no_api_key": "Please keep at least one Trial package token or Model Hub API key.",
       "source_not_configured": "The selected source mode requires at least one key in the corresponding group.",
       "unknown": "An unexpected error occurred. Please try again later."
+    }
+  },
+  "entity": {
+    "tts": {
+      "tts": {
+        "name": "Text-to-Speech"
+      }
+    },
+    "stt": {
+      "stt": {
+        "name": "Speech-to-Text"
+      }
+    },
+    "sensor": {
+      "nguon_tts": {
+        "name": "TTS source"
+      },
+      "nguon_stt": {
+        "name": "STT source"
+      },
+      "nguon_bien_so": {
+        "name": "License plate source"
+      },
+      "nguon_ocr": {
+        "name": "OCR source"
+      },
+      "so_khoa_dang_nghi": {
+        "name": "Keys cooling down"
+      },
+      "loi_gan_nhat": {
+        "name": "Latest error"
+      }
+    },
+    "button": {
+      "kiem_tra_khoa": {
+        "name": "Check keys"
+      }
+    }
+  },
+  "services": {
+    "nhan_dang_bien_so": {
+      "name": "Detect license plate",
+      "description": "Recognize a vehicle license plate from a camera snapshot or an image file in an allowed Home Assistant directory using Viettel AI ANPR (requires a Trial package token). Specify exactly one of camera_entity_id or duong_dan_anh.",
+      "fields": {
+        "camera_entity_id": {
+          "name": "Camera entity",
+          "description": "Camera entity ID to capture a snapshot for license plate recognition. Do not combine with duong_dan_anh."
+        },
+        "duong_dan_anh": {
+          "name": "Image path",
+          "description": "Path to a license plate image inside a directory allowed by Home Assistant (allowlist_external_dirs). Do not combine with camera_entity_id."
+        },
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Optional config entry ID when multiple Viettel AI entries exist. If omitted, the first entry with a Trial package token is used."
+        }
+      }
+    },
+    "doc_chu_tu_anh": {
+      "name": "Read text from document (OCR)",
+      "description": "Extract markdown text from a supported document image (camera snapshot or allowed image file) using Viettel AI Model Hub /ocr (requires a Model Hub API key). Specify only one of camera_entity_id or duong_dan_anh. Limit: 8 MiB (auto-resized if Pillow is installed), 60-second timeout.",
+      "fields": {
+        "camera_entity_id": {
+          "name": "Camera entity",
+          "description": "Camera entity ID to capture a snapshot for OCR. Specify only one of camera_entity_id or duong_dan_anh."
+        },
+        "duong_dan_anh": {
+          "name": "Image path",
+          "description": "Path to an image file inside a directory allowed by Home Assistant (allowlist_external_dirs). Specify only one of camera_entity_id or duong_dan_anh."
+        },
+        "kieu": {
+          "name": "Document type",
+          "description": "Choose a supported document type (dang_kiem, dang_ky_xe, cccd, ho_chieu, giay_phep_lai_xe, hoa_don — uses /ocr and returns {trang: [markdown...]}). Defaults to dang_kiem."
+        },
+        "entry_id": {
+          "name": "Entry ID",
+          "description": "Optional config entry ID when multiple Viettel AI entries exist. If omitted, the first entry with a Model Hub API key is used."
+        }
+      }
+    }
+  },
+  "issues": {
+    "all_keys_failed": {
+      "title": "All {group_name} keys failed",
+      "description": "Every enabled key in {group_name} for {entry_title} has failed or is cooling down. Check your quota, expiration date, or re-authenticate your keys in Viettel AI settings."
+    },
+    "package_expiring": {
+      "title": "{group_name} package expiring soon",
+      "description": "The Viettel AI API reported that {group_name} is expiring on {expiry_date}. Renew your package or add a backup key to avoid service interruption."
     }
   }
 }

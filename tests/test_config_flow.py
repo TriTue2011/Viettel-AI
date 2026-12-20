@@ -883,7 +883,7 @@ async def test_options_flow_settings_voices_normalization_and_validation():
 
     # Uses runtime.voices when available
     custom_voices = [("custom-a", "Giọng A"), ("custom-b", "Giọng B")]
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = integration.ViettelAIRuntimeData(
+    entry.runtime_data = integration.ViettelAIRuntimeData(
         router=SourceRouter(mode=SOURCE_TRAI_NGHIEM),
         voices=custom_voices,
     )
@@ -1169,7 +1169,7 @@ async def test_integration_setup_and_unload_lifecycle_v2_multi_key(
         req["method"] == "GET" and req["path"] == "/tts/voices"
         for req in fake_viettel_server.requests
     )
-    runtime = hass.data[DOMAIN][entry.entry_id]
+    runtime = entry.runtime_data
     assert isinstance(runtime, integration.ViettelAIRuntimeData)
     assert isinstance(runtime.router, SourceRouter)
     assert isinstance(runtime.trai_nghiem_client, ViettelAIClient)
@@ -1180,21 +1180,17 @@ async def test_integration_setup_and_unload_lifecycle_v2_multi_key(
         ("hn-quynhanh", "Quỳnh Anh — Nữ miền Bắc"),
         ("hcm-diemmy", "Diễm My — Nữ miền Nam"),
     ]
-    assert len(entry.update_listeners) == 1
-    assert len(entry.unload_callbacks) == 1
+    assert entry.update_listeners == []
+    assert entry.unload_callbacks == []
     hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
-        entry, [Platform.TTS, Platform.STT, Platform.SENSOR]
+        entry, [Platform.TTS, Platform.STT, Platform.SENSOR, Platform.BUTTON]
     )
-
-    # Trigger update listener -> reloads entry
-    await entry.update_listeners[0](hass, entry)
-    hass.config_entries.async_reload.assert_awaited_once_with(entry.entry_id)
 
     assert await integration.async_unload_entry(hass, entry) is True
     hass.config_entries.async_unload_platforms.assert_awaited_once_with(
-        entry, [Platform.TTS, Platform.STT, Platform.SENSOR]
+        entry, [Platform.TTS, Platform.STT, Platform.SENSOR, Platform.BUTTON]
     )
-    assert entry.entry_id not in hass.data[DOMAIN]
+    assert entry.runtime_data is None
     _assert_no_secrets(
         caplog.text, VALID_TEST_TOKEN, TRIAL_TOKEN_2, VALID_MODEL_HUB_KEY
     )

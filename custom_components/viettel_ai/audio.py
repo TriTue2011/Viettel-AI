@@ -140,6 +140,14 @@ def _strip_id3v1(data: bytes) -> bytes:
     return data
 
 
+def strip_mp3_tags_for_stream(chunk: bytes, *, is_first: bool) -> bytes:
+    """Strip ID3v1 on every chunk and ID3v2 on subsequent streamed MP3 chunks."""
+    if not chunk:
+        return chunk
+    processed = chunk if is_first else _strip_id3v2(chunk)
+    return _strip_id3v1(processed)
+
+
 def concat_mp3(chunks: list[bytes]) -> bytes:
     """Concatenate MP3 chunks while stripping duplicate ID3 tags between chunks."""
     non_empty = [chunk for chunk in chunks if chunk]

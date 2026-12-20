@@ -30,3 +30,56 @@ nhan_dang_bien_so:
       required: false
       selector:
         text:
+
+doc_chu_tu_anh:
+  name: Đọc chữ từ giấy tờ (OCR)
+  description: >-
+    Đọc văn bản dạng markdown từ ảnh giấy tờ (chụp camera hoặc tệp ảnh trong
+    thư mục được Home Assistant cho phép) qua endpoint /ocr của Viettel AI
+    Model Hub (yêu cầu API key Model Hub). Chỉ dùng một trong hai tham số
+    camera_entity_id hoặc duong_dan_anh. Giới hạn kích thước ảnh 8 MiB (tự động
+    thu nhỏ nếu Home Assistant có sẵn Pillow), timeout 60 giây.
+  fields:
+    camera_entity_id:
+      name: Thực thể camera
+      description: >-
+        Mã thực thể camera để chụp ảnh gửi OCR (chỉ dùng một trong hai tham số:
+        camera_entity_id hoặc duong_dan_anh).
+      required: false
+      selector:
+        entity:
+          domain: camera
+    duong_dan_anh:
+      name: Đường dẫn ảnh
+      description: >-
+        Đường dẫn tới tệp ảnh nằm trong thư mục được Home Assistant cho phép
+        (allowlist_external_dirs). Chỉ dùng một trong hai tham số:
+        camera_entity_id hoặc duong_dan_anh.
+      required: false
+      selector:
+        text:
+    kieu:
+      name: Kiểu tài liệu
+      description: >-
+        Chọn loại giấy tờ hỗ trợ để đọc qua endpoint /ocr (trả về {trang:
+        [markdown...]}): dang_kiem, dang_ky_xe, cccd, ho_chieu,
+        giay_phep_lai_xe, hoa_don.
+      required: false
+      default: dang_kiem
+      selector:
+        select:
+          options:
+            - dang_kiem
+            - dang_ky_xe
+            - cccd
+            - ho_chieu
+            - giay_phep_lai_xe
+            - hoa_don
+    entry_id:
+      name: Mã cấu hình (Entry ID)
+      description: >-
+        Tùy chọn chọn một cấu hình Viettel AI cụ thể khi có nhiều entry. Nếu để
+        trống, tích hợp tự dùng entry đầu tiên có API key Model Hub.
+      required: false
+      selector:
+        text:

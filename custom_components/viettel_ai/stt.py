@@ -22,8 +22,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import ViettelAIError
 from .audio import pcm_to_wav
-from .entity import thiet_bi_viettel
-from .const import DOMAIN, STT_MAX_AUDIO_BYTES, SUPPORTED_LANGUAGES
+from .const import STT_MAX_AUDIO_BYTES, SUPPORTED_LANGUAGES
+from .entity import ViettelAIEntity
 
 if TYPE_CHECKING:
     from . import ViettelAIRuntimeData
@@ -44,14 +44,15 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Viettel AI STT entity from a config entry."""
-    runtime: ViettelAIRuntimeData = hass.data[DOMAIN][config_entry.entry_id]
+    runtime: ViettelAIRuntimeData = config_entry.runtime_data
     async_add_entities([ViettelAISTTEntity(config_entry, runtime)])
 
 
-class ViettelAISTTEntity(SpeechToTextEntity):
+class ViettelAISTTEntity(SpeechToTextEntity, ViettelAIEntity):
     """Viettel AI Speech-to-Text entity."""
 
-    _attr_name = "Viettel AI STT"
+    _attr_has_entity_name = True
+    _attr_translation_key = "stt"
 
     def __init__(
         self,
@@ -59,10 +60,10 @@ class ViettelAISTTEntity(SpeechToTextEntity):
         runtime: ViettelAIRuntimeData,
     ) -> None:
         """Initialize the Viettel AI STT entity."""
+        ViettelAIEntity.__init__(self, config_entry.entry_id)
         self._config_entry = config_entry
         self._runtime = runtime
         self._attr_unique_id = f"{config_entry.entry_id}_stt"
-        self._attr_device_info = thiet_bi_viettel(config_entry.entry_id)
 
     @property
     def supported_languages(self) -> list[str]:

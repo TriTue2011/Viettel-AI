@@ -15,6 +15,7 @@ from homeassistant.components.stt import (
     SpeechMetadata,
     SpeechResultState,
 )
+from homeassistant.helpers.device_registry import DeviceEntryType
 import pytest
 
 from custom_components.viettel_ai import ViettelAIRuntimeData
@@ -22,17 +23,20 @@ from custom_components.viettel_ai.api import (
     ViettelAIClient,
     ViettelAIConnectionError,
 )
-from custom_components.viettel_ai.const import CONF_TOKEN, SOURCE_TRAI_NGHIEM
+from custom_components.viettel_ai.const import CONF_TOKEN, DOMAIN, SOURCE_TRAI_NGHIEM
 from custom_components.viettel_ai.providers import SourceRouter, TraiNghiemSource
 import custom_components.viettel_ai.stt as stt_module
-from custom_components.viettel_ai.stt import ViettelAISTTEntity
+from custom_components.viettel_ai.stt import (
+    ViettelAISTTEntity,
+    async_setup_entry as async_setup_stt_entry,
+)
 
-from .conftest import FakeConfigEntry, VALID_TEST_TOKEN, make_wav_bytes
+from .conftest import FakeConfigEntry, FakeHass, VALID_TEST_TOKEN, make_wav_bytes
 
 
-def _default_metadata() -> SpeechMetadata:
+def _default_metadata(language: str = "vi") -> SpeechMetadata:
     return SpeechMetadata(
-        language="vi",
+        language=language,
         format=AudioFormats.WAV,
         codec=AudioCodecs.PCM,
         bit_rate=AudioBitRates.BITRATE_16,
@@ -64,12 +68,63 @@ def _make_stt_entity(client_session, base_url: str) -> ViettelAISTTEntity:
 def test_stt_supported_properties(client_session):
     entity = _make_stt_entity(client_session, "http://127.0.0.1:9999")
 
-    assert entity.supported_languages == ["vi"]
+    assert entity.has_entity_name is True
+    assert entity.translation_key == "stt"
+    assert entity.unique_id == "entry-viettel-001_stt"
+    assert entity.device_info["identifiers"] == {(DOMAIN, "entry-viettel-001")}
+    assert entity.device_info["name"] == "Viettel AI"
+    assert entity.device_info["manufacturer"] == "Viettel"
+    assert entity.device_info["entry_type"] == DeviceEntryType.SERVICE
+    assert entity.supported_languages == ["vi", "vi-VN"]
     assert entity.supported_formats == [AudioFormats.WAV]
     assert entity.supported_codecs == [AudioCodecs.PCM]
     assert entity.supported_bit_rates == [AudioBitRates.BITRATE_16]
     assert entity.supported_sample_rates == [AudioSampleRates.SAMPLERATE_16000]
     assert entity.supported_channels == [AudioChannels.CHANNEL_MONO]
+
+
+@pytest.mark.asyncio
+async def test_stt_async_setup_entry_uses_runtime_data(client_session):
+    entry = FakeConfigEntry(
+        entry_id="entry-stt-runtime",
+        data={CONF_TOKEN: VALID_TEST_TOKEN},
+    )
+    hass = FakeHass([entry])
+    client = ViettelAIClient(client_session, VALID_TEST_TOKEN, base_url="http://127.0.0.1:9999")
+    runtime = ViettelAIRuntimeData(
+        router=SourceRouter(
+            mode=SOURCE_TRAI_NGHIEM,
+            trai_nghiem=TraiNghiemSource(client),
+            secrets=(VALID_TEST_TOKEN,),
+        ),
+        voices=[],
+        trai_nghiem_client=client,
+    )
+    entry.runtime_data = runtime
+
+    added: list[ViettelAISTTEntity] = []
+    await async_setup_stt_entry(hass, entry, added.extend)
+
+    assert DOMAIN not in hass.data
+    assert len(added) == 1
+    assert isinstance(added[0], ViettelAISTTEntity)
+    assert added[0]._runtime is runtime
+    assert added[0].unique_id == "entry-stt-runtime_stt"
+
+
+@pytest.mark.asyncio
+async def test_stt_accepts_vi_vn_language(fake_viettel_server, client_session):
+    entity = _make_stt_entity(client_session, fake_viettel_server.base_url)
+    raw_wav = make_wav_bytes(pcm_data=b"\x04\x00" * 64)
+
+    result = await entity.async_process_audio_stream(
+        _default_metadata(language="vi-VN"),
+        _chunk_stream([raw_wav]),
+    )
+
+    assert result.result == SpeechResultState.SUCCESS
+    assert result.text == "xin chào việt nam"
+    assert len(fake_viettel_server.requests) == 1
 
 
 @pytest.mark.asyncio

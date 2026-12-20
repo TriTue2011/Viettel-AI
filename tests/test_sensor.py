@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import aiohttp
 from aiohttp import web
+from homeassistant.components.sensor import SensorStateClass
+from homeassistant.helpers.device_registry import DeviceEntryType
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.util import slugify
+from homeassistant.helpers.entity import EntityCategory
 import pytest
 
 from custom_components.viettel_ai import ViettelAIRuntimeData
@@ -20,6 +22,7 @@ from custom_components.viettel_ai.api import (
 from custom_components.viettel_ai.const import (
     DEFAULT_VOICES,
     DOMAIN,
+    OP_TTS,
     RATE_LIMIT_COOLDOWN_SECONDS,
     SIGNAL_SOURCE_UPDATE_FMT,
     SOURCE_COOLDOWN_SECONDS,
@@ -35,6 +38,8 @@ from custom_components.viettel_ai.providers import (
     TTSOptions,
 )
 from custom_components.viettel_ai.sensor import (
+    ViettelAILastErrorSensor,
+    ViettelAIRestingKeysSensor,
     ViettelAISourceSensor,
     async_setup_entry,
 )
@@ -75,13 +80,13 @@ async def _setup_sensor_entities(
     entry: FakeConfigEntry,
     router: SourceRouter,
     signal: str,
-) -> dict[str, ViettelAISourceSensor]:
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = ViettelAIRuntimeData(
+) -> dict[str, Any]:
+    entry.runtime_data = ViettelAIRuntimeData(
         router=router,
         voices=list(DEFAULT_VOICES),
         signal_update=signal,
     )
-    added: list[ViettelAISourceSensor] = []
+    added: list[Any] = []
     await async_setup_entry(hass, entry, added.extend)
     return {sensor.unique_id: sensor for sensor in added}
 
@@ -148,7 +153,7 @@ def _make_multi_key_router(
 class TestViettelAISourceSensor:
     """Tests for sensor setup, metadata, live updates, multi-key state, and redaction."""
 
-    async def test_setup_entry_creates_tts_stt_and_anpr_sensors(self) -> None:
+    async def test_setup_entry_creates_all_six_diagnostic_sensors(self) -> None:
         entry = FakeConfigEntry(entry_id="entry-sensor-001")
         hass = FakeHass([entry])
         signal = SIGNAL_SOURCE_UPDATE_FMT.format(entry_id=entry.entry_id)
@@ -160,22 +165,58 @@ class TestViettelAISourceSensor:
 
         sensors = await _setup_sensor_entities(hass, entry, router, signal)
 
-        assert len(sensors) == 3
+        expected_keys = (
+            "nguon_tts",
+            "nguon_stt",
+            "nguon_bien_so",
+            "nguon_ocr",
+            "so_khoa_dang_nghi",
+            "loi_gan_nhat",
+        )
+        assert len(sensors) == 6
+        assert DOMAIN not in hass.data
+
+        for suffix in expected_keys:
+            uid = f"{entry.entry_id}_{suffix}"
+            assert uid in sensors
+            sensor = sensors[uid]
+            assert sensor.unique_id == uid
+            assert sensor.has_entity_name is True
+            assert sensor.translation_key == suffix
+            assert sensor.entity_category == EntityCategory.DIAGNOSTIC
+            assert sensor.should_poll is False
+            assert sensor.device_info["identifiers"] == {(DOMAIN, entry.entry_id)}
+            assert sensor.device_info["entry_type"] == DeviceEntryType.SERVICE
+
         tts_sensor = sensors[f"{entry.entry_id}_nguon_tts"]
         stt_sensor = sensors[f"{entry.entry_id}_nguon_stt"]
         anpr_sensor = sensors[f"{entry.entry_id}_nguon_bien_so"]
+        ocr_sensor = sensors[f"{entry.entry_id}_nguon_ocr"]
+        resting_sensor = sensors[f"{entry.entry_id}_so_khoa_dang_nghi"]
+        last_error_sensor = sensors[f"{entry.entry_id}_loi_gan_nhat"]
 
-        for sensor in (tts_sensor, stt_sensor, anpr_sensor):
+        for sensor in (tts_sensor, stt_sensor, anpr_sensor, ocr_sensor):
             assert isinstance(sensor, ViettelAISourceSensor)
-            assert sensor.should_poll is False
             assert sensor.native_value is None
 
-        assert tts_sensor.name == "Viettel AI Nguồn TTS"
-        assert stt_sensor.name == "Viettel AI Nguồn STT"
-        assert anpr_sensor.name == "Viettel AI Nguồn Biển số"
-        assert slugify(tts_sensor.name) == "viettel_ai_nguon_tts"
-        assert slugify(stt_sensor.name) == "viettel_ai_nguon_stt"
-        assert slugify(anpr_sensor.name) == "viettel_ai_nguon_bien_so"
+        assert isinstance(resting_sensor, ViettelAIRestingKeysSensor)
+        assert resting_sensor.state_class == SensorStateClass.MEASUREMENT
+        assert resting_sensor.native_value == 0
+        assert resting_sensor.extra_state_attributes == {
+            "khoa_dang_nghi": [],
+            "theo_tac_vu": {"tts": 0, "stt": 0, "anpr": 0, "ocr": 0},
+            "tong_khoa_bat": 2,
+        }
+
+        assert isinstance(last_error_sensor, ViettelAILastErrorSensor)
+        assert last_error_sensor.native_value is None
+        assert last_error_sensor.extra_state_attributes == {
+            "loi_theo_khoa": {
+                "Trải nghiệm #1": None,
+                "Model Hub #1": None,
+            },
+            "ket_qua_kiem_tra": {},
+        }
 
         expected_initial_attrs = {
             "che_do": SOURCE_TRAI_NGHIEM_TRUOC,
@@ -194,6 +235,7 @@ class TestViettelAISourceSensor:
         assert tts_sensor.extra_state_attributes == expected_initial_attrs
         assert stt_sensor.extra_state_attributes == expected_initial_attrs
         assert anpr_sensor.extra_state_attributes == expected_initial_attrs
+        assert ocr_sensor.extra_state_attributes == expected_initial_attrs
 
     async def test_lifecycle_updates_via_dispatcher_and_recovers_after_cooldown(
         self,
@@ -543,3 +585,297 @@ class TestViettelAISourceSensor:
         assert "Bearer ***" in str(attrs["loi_theo_khoa"]["Acc vợ"])
         assert "Bearer ***" in str(attrs["loi_theo_khoa"]["Hub 1"])
         assert "Bearer ***" in err_text
+
+    async def test_ocr_sensor_updates_on_ocr_image(
+        self,
+        fake_viettel_server: FakeViettelServer,
+        client_session: aiohttp.ClientSession,
+    ) -> None:
+        entry = FakeConfigEntry(entry_id="entry-sensor-ocr")
+        hass = FakeHass([entry])
+        signal = SIGNAL_SOURCE_UPDATE_FMT.format(entry_id=entry.entry_id)
+        fake_viettel_server.valid_model_hub_keys = {KEY_HUB_1}
+
+        router = _make_multi_key_router(
+            client_session, fake_viettel_server, hass, signal
+        )
+        sensors = await _setup_sensor_entities(hass, entry, router, signal)
+        ocr_sensor = sensors[f"{entry.entry_id}_nguon_ocr"]
+        ocr_sensor.hass = hass
+        write_mock = MagicMock()
+        ocr_sensor.async_write_ha_state = write_mock  # type: ignore[method-assign]
+        await ocr_sensor.async_added_to_hass()
+
+        assert ocr_sensor.native_value is None
+        result = await router.ocr_image(FAKE_JPEG_BYTES, doc_model="car_inspection")
+        assert result.trang == [
+            "# Trang 1\nBiển số: 30A-123.45",
+            "# Trang 2\nHạn đăng kiểm: 2027-06-01",
+        ]
+        assert write_mock.call_count >= 1
+        assert ocr_sensor.native_value == SOURCE_MODEL_HUB
+        assert ocr_sensor.extra_state_attributes["khoa_gan_nhat"] == "Hub 1"
+        assert ocr_sensor.extra_state_attributes["so_khoa_dang_nghi"] == 0
+
+    async def test_resting_keys_and_last_error_sensors(
+        self,
+        fake_viettel_server: FakeViettelServer,
+        client_session: aiohttp.ClientSession,
+    ) -> None:
+        entry = FakeConfigEntry(entry_id="entry-sensor-diag")
+        hass = FakeHass([entry])
+        signal = SIGNAL_SOURCE_UPDATE_FMT.format(entry_id=entry.entry_id)
+        clock = _FakeClock()
+
+        long_secret_msg = f"Lỗi rất dài token={TOKEN_ACC_CHINH} " + ("x" * 350)
+
+        async def _trial_handler(_req: web.Request, body: dict[str, Any]) -> web.Response:
+            token = body.get("token", "")
+            if token == TOKEN_ACC_CHINH:
+                return web.json_response(
+                    {"code": 401, "vi_message": long_secret_msg},
+                    status=401,
+                )
+            return web.Response(
+                body=make_mp3_frame(b"backup-ok"),
+                status=200,
+                headers={"Content-Type": "audio/mpeg"},
+            )
+
+        fake_viettel_server.tts_handler = _trial_handler
+        router = _make_multi_key_router(
+            client_session, fake_viettel_server, hass, signal, clock=clock
+        )
+        sensors = await _setup_sensor_entities(hass, entry, router, signal)
+        resting_sensor = sensors[f"{entry.entry_id}_so_khoa_dang_nghi"]
+        last_error_sensor = sensors[f"{entry.entry_id}_loi_gan_nhat"]
+
+        for sensor in (resting_sensor, last_error_sensor):
+            sensor.hass = hass
+            sensor.async_write_ha_state = MagicMock()  # type: ignore[method-assign]
+            await sensor.async_added_to_hass()
+
+        assert resting_sensor.state_class == SensorStateClass.MEASUREMENT
+        assert resting_sensor.native_value == 0
+        assert last_error_sensor.native_value is None
+
+        # Acc chính hits 401 (resting across ops), failover succeeds on Acc vợ
+        await router.tts("thử nghiệm", TTSOptions())
+
+        assert resting_sensor.native_value == 1
+        assert resting_sensor.extra_state_attributes == {
+            "khoa_dang_nghi": ["Acc chính"],
+            "theo_tac_vu": {"tts": 1, "stt": 1, "anpr": 1, "ocr": 0},
+            "tong_khoa_bat": 3,
+        }
+
+        err_val = last_error_sensor.native_value
+        assert isinstance(err_val, str)
+        assert len(err_val) == 255
+        assert err_val.endswith("…")
+        _assert_no_secrets(err_val, TOKEN_ACC_CHINH, TOKEN_ACC_VO, KEY_HUB_1)
+        err_attrs = last_error_sensor.extra_state_attributes
+        assert err_attrs["loi_theo_khoa"]["Acc chính"] is not None
+        assert err_attrs["loi_theo_khoa"]["Acc vợ"] is None
+        assert err_attrs["loi_theo_khoa"]["Hub 1"] is None
+        assert err_attrs["ket_qua_kiem_tra"] == {}
+        _assert_no_secrets(repr(err_attrs), TOKEN_ACC_CHINH, TOKEN_ACC_VO, KEY_HUB_1)
+
+        # After cooldown expires, resting count returns to 0
+        clock.advance(SOURCE_COOLDOWN_SECONDS)
+        assert resting_sensor.native_value == 0
+        assert resting_sensor.extra_state_attributes["khoa_dang_nghi"] == []
+
+    async def test_resting_and_source_sensors_auto_refresh_when_cooldown_expires(
+        self,
+        fake_viettel_server: FakeViettelServer,
+        client_session: aiohttp.ClientSession,
+    ) -> None:
+        entry = FakeConfigEntry(entry_id="entry-sensor-timer")
+        hass = FakeHass([entry])
+        signal = SIGNAL_SOURCE_UPDATE_FMT.format(entry_id=entry.entry_id)
+        clock = _FakeClock()
+
+        retry_after_by_token = {
+            TOKEN_ACC_CHINH: "10",
+            TOKEN_ACC_VO: "25",
+        }
+
+        async def _trial_handler(_req: web.Request, body: dict[str, Any]) -> web.Response:
+            token = body.get("token", "")
+            retry_after = retry_after_by_token[token]
+            return web.json_response(
+                {"code": 429, "vi_message": "Quá giới hạn tốc độ"},
+                status=429,
+                headers={"Retry-After": retry_after},
+            )
+
+        fake_viettel_server.tts_handler = _trial_handler
+        fake_viettel_server.valid_model_hub_keys = {KEY_HUB_1}
+
+        router = _make_multi_key_router(
+            client_session, fake_viettel_server, hass, signal, clock=clock
+        )
+        sensors = await _setup_sensor_entities(hass, entry, router, signal)
+        resting_sensor = sensors[f"{entry.entry_id}_so_khoa_dang_nghi"]
+        tts_sensor = sensors[f"{entry.entry_id}_nguon_tts"]
+        assert isinstance(resting_sensor, ViettelAIRestingKeysSensor)
+        assert isinstance(tts_sensor, ViettelAISourceSensor)
+        assert tts_sensor._operation == OP_TTS
+
+        resting_write = MagicMock()
+        tts_write = MagicMock()
+        resting_sensor.hass = hass
+        tts_sensor.hass = hass
+        resting_sensor.async_write_ha_state = resting_write  # type: ignore[method-assign]
+        tts_sensor.async_write_ha_state = tts_write  # type: ignore[method-assign]
+
+        scheduled: list[dict[str, Any]] = []
+
+        def _fake_call_later(_hass: Any, delay: float, action: Any) -> MagicMock:
+            cancel = MagicMock()
+            scheduled.append(
+                {
+                    "owner": getattr(action, "__self__", None),
+                    "delay": float(delay),
+                    "action": action,
+                    "cancel": cancel,
+                }
+            )
+            return cancel
+
+        def _timers_for(sensor: Any) -> list[dict[str, Any]]:
+            return [item for item in scheduled if item["owner"] is sensor]
+
+        with patch(
+            "custom_components.viettel_ai.sensor.async_call_later",
+            side_effect=_fake_call_later,
+        ):
+            await resting_sensor.async_added_to_hass()
+            await tts_sensor.async_added_to_hass()
+            assert scheduled == []
+
+            # Trigger 10s cooldown on Acc chính and 25s cooldown on Acc vợ; Hub 1 succeeds
+            await router.tts("lượt 1", TTSOptions())
+
+            assert resting_sensor.native_value == 2
+            assert tts_sensor.extra_state_attributes["so_khoa_dang_nghi"] == 2
+            resting_timer_1 = _timers_for(resting_sensor)[-1]
+            tts_timer_1 = _timers_for(tts_sensor)[-1]
+            assert resting_timer_1["delay"] == pytest.approx(10.0)
+            assert tts_timer_1["delay"] == pytest.approx(10.0)
+            resting_timer_1["cancel"].assert_not_called()
+            tts_timer_1["cancel"].assert_not_called()
+
+            requests_after_call = len(fake_viettel_server.requests)
+            resting_writes_before_1 = resting_write.call_count
+            tts_writes_before_1 = tts_write.call_count
+
+            # Advance 10s and invoke timer callbacks directly (no new API call)
+            clock.advance(10.0)
+            resting_timer_1["action"](None)
+            tts_timer_1["action"](None)
+
+            assert len(fake_viettel_server.requests) == requests_after_call
+            assert resting_write.call_count == resting_writes_before_1 + 1
+            assert tts_write.call_count == tts_writes_before_1 + 1
+            assert resting_sensor.native_value == 1
+            assert tts_sensor.extra_state_attributes["so_khoa_dang_nghi"] == 1
+            assert tts_sensor.extra_state_attributes["khoa_dang_nghi"] == ["Acc vợ"]
+
+            resting_timer_2 = _timers_for(resting_sensor)[-1]
+            tts_timer_2 = _timers_for(tts_sensor)[-1]
+            assert resting_timer_2 is not resting_timer_1
+            assert tts_timer_2 is not tts_timer_1
+            assert resting_timer_2["delay"] == pytest.approx(15.0)
+            assert tts_timer_2["delay"] == pytest.approx(15.0)
+            resting_timer_2["cancel"].assert_not_called()
+            tts_timer_2["cancel"].assert_not_called()
+
+            resting_writes_before_2 = resting_write.call_count
+            tts_writes_before_2 = tts_write.call_count
+            resting_count_before_2 = len(_timers_for(resting_sensor))
+            tts_count_before_2 = len(_timers_for(tts_sensor))
+
+            # Advance 15s and invoke new callbacks -> all resting keys cleared, no new timer
+            clock.advance(15.0)
+            resting_timer_2["action"](None)
+            tts_timer_2["action"](None)
+
+            assert len(fake_viettel_server.requests) == requests_after_call
+            assert resting_write.call_count == resting_writes_before_2 + 1
+            assert tts_write.call_count == tts_writes_before_2 + 1
+            assert resting_sensor.native_value == 0
+            assert tts_sensor.extra_state_attributes["so_khoa_dang_nghi"] == 0
+            assert tts_sensor.extra_state_attributes["khoa_dang_nghi"] == []
+            assert len(_timers_for(resting_sensor)) == resting_count_before_2
+            assert len(_timers_for(tts_sensor)) == tts_count_before_2
+
+    async def test_cooldown_timer_cancelled_on_entity_remove(
+        self,
+        fake_viettel_server: FakeViettelServer,
+        client_session: aiohttp.ClientSession,
+    ) -> None:
+        entry = FakeConfigEntry(entry_id="entry-sensor-cancel")
+        hass = FakeHass([entry])
+        signal = SIGNAL_SOURCE_UPDATE_FMT.format(entry_id=entry.entry_id)
+        clock = _FakeClock()
+
+        async def _trial_handler(_req: web.Request, body: dict[str, Any]) -> web.Response:
+            if body.get("token") == TOKEN_ACC_CHINH:
+                return web.json_response(
+                    {"code": 429, "vi_message": "Quá giới hạn tốc độ"},
+                    status=429,
+                    headers={"Retry-After": "10"},
+                )
+            return web.Response(
+                body=make_mp3_frame(b"backup-ok"),
+                status=200,
+                headers={"Content-Type": "audio/mpeg"},
+            )
+
+        fake_viettel_server.tts_handler = _trial_handler
+        router = _make_multi_key_router(
+            client_session, fake_viettel_server, hass, signal, clock=clock
+        )
+        sensors = await _setup_sensor_entities(hass, entry, router, signal)
+        resting_sensor = sensors[f"{entry.entry_id}_so_khoa_dang_nghi"]
+        tts_sensor = sensors[f"{entry.entry_id}_nguon_tts"]
+
+        for sensor in (resting_sensor, tts_sensor):
+            sensor.hass = hass
+            sensor.async_write_ha_state = MagicMock()  # type: ignore[method-assign]
+
+        scheduled: list[dict[str, Any]] = []
+
+        def _fake_call_later(_hass: Any, delay: float, action: Any) -> MagicMock:
+            cancel = MagicMock()
+            scheduled.append(
+                {
+                    "owner": getattr(action, "__self__", None),
+                    "delay": float(delay),
+                    "cancel": cancel,
+                }
+            )
+            return cancel
+
+        with patch(
+            "custom_components.viettel_ai.sensor.async_call_later",
+            side_effect=_fake_call_later,
+        ):
+            await resting_sensor.async_added_to_hass()
+            await tts_sensor.async_added_to_hass()
+            await router.tts("gây cooldown", TTSOptions())
+
+            resting_timer = [item for item in scheduled if item["owner"] is resting_sensor][-1]
+            tts_timer = [item for item in scheduled if item["owner"] is tts_sensor][-1]
+            assert resting_timer["delay"] == pytest.approx(10.0)
+            assert tts_timer["delay"] == pytest.approx(10.0)
+            resting_timer["cancel"].assert_not_called()
+            tts_timer["cancel"].assert_not_called()
+
+            await resting_sensor.async_remove()
+            await tts_sensor.async_remove()
+
+            resting_timer["cancel"].assert_called_once()
+            tts_timer["cancel"].assert_called_once()

@@ -4,7 +4,12 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "viettel_ai"
-PLATFORMS: list[Platform] = [Platform.TTS, Platform.STT, Platform.SENSOR]
+PLATFORMS: list[Platform] = [
+    Platform.TTS,
+    Platform.STT,
+    Platform.SENSOR,
+    Platform.BUTTON,
+]
 
 # API endpoints — gói Trải nghiệm
 API_BASE_URL = "https://viettelai.vn"
@@ -16,8 +21,29 @@ STT_ENDPOINT = "/asr/recognize"
 MODEL_HUB_BASE_URL = "https://viettelai.vn/model-as-a-service/v1"
 MODEL_HUB_TTS_ENDPOINT = "/audio/speech"
 MODEL_HUB_STT_ENDPOINT = "/audio/transcriptions"
+MODEL_HUB_OCR_ENDPOINT = "/ocr"
 MODEL_HUB_TTS_MODEL = "vai-tts"
 MODEL_HUB_STT_MODEL = "vai-stt"
+
+# OCR (đọc chữ từ ảnh / giấy tờ — Model Hub)
+OCR_TIMEOUT_SECONDS = 60
+OCR_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+OCR_MAX_RAW_IMAGE_BYTES = 32 * 1024 * 1024
+SERVICE_OCR_IMAGE = "doc_chu_tu_anh"
+ATTR_OCR_TYPE = "kieu"
+OCR_DOC_TYPE_TO_MODEL: dict[str, str] = {
+    "dang_kiem": "car_inspection",
+    "dang_ky_xe": "car_registration",
+    "cccd": "id_card",
+    "ho_chieu": "passport",
+    "giay_phep_lai_xe": "driver_license",
+    "hoa_don": "invoice",
+}
+OCR_DEFAULT_DOC_TYPE = "dang_kiem"
+OCR_ALLOWED_DOC_MODELS: frozenset[str] = frozenset(OCR_DOC_TYPE_TO_MODEL.values())
+
+# Package expiry warning threshold (days) when API explicitly returns expiry
+EXPIRY_WARNING_DAYS = 14
 
 # ANPR (nhận dạng biển số xe — gói Trải nghiệm)
 ANPR_ENDPOINT = "/plate/detect_plate"
@@ -79,6 +105,7 @@ DEFAULT_TRANSIENT_COOLDOWN_SECONDS = 0.0
 OP_TTS = "tts"
 OP_STT = "stt"
 OP_ANPR = "anpr"
+OP_OCR = "ocr"
 SIGNAL_SOURCE_UPDATE_FMT = f"{DOMAIN}_source_update_{{entry_id}}"
 
 # Audio format mapping for Viettel AI `tts_return_option`
@@ -91,7 +118,7 @@ FORMAT_TO_RETURN_OPTION: dict[str, int] = {
 
 # Language and option defaults / bounds
 DEFAULT_LANGUAGE = "vi"
-SUPPORTED_LANGUAGES: list[str] = [DEFAULT_LANGUAGE]
+SUPPORTED_LANGUAGES: list[str] = [DEFAULT_LANGUAGE, "vi-VN"]
 
 DEFAULT_VOICE = "hn-quynhanh"
 DEFAULT_SPEED = 1.0
